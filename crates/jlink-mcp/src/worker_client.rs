@@ -67,8 +67,16 @@ pub struct WorkerAttachment {
     child: Option<Child>,
 }
 
+// A Windows teardown hook delayed a successful exit by 31.1 s after the
+// disconnect ACK. This bound applies only to an acknowledged, owned child.
+const EXIT_WAIT_MS: u32 = 40_000;
+
 impl WorkerAttachment {
     pub(crate) fn disconnect(slot: &mut Option<Self>) -> Result<(), JlinkError> {
+        Self::disconnect_with_limit(slot, EXIT_WAIT_MS)
+    }
+
+    fn disconnect_with_limit(slot: &mut Option<Self>, limit_ms: u32) -> Result<(), JlinkError> {
         let Some(attachment) = slot.as_ref() else {
             return Ok(());
         };
@@ -78,7 +86,7 @@ impl WorkerAttachment {
         // endpoint, even if the process subsequently fails during DLL unload.
         slot.take()
             .expect("disconnect was acknowledged")
-            .wait_for_exit()
+            .wait_for_exit(limit_ms)
     }
 
     /// Returns the spawned process handle when this call created the Worker.
@@ -93,10 +101,10 @@ impl WorkerAttachment {
     /// Returns a stable cleanup, transport, protocol, or process-wait error.
     pub fn shutdown(&mut self) -> Result<(), JlinkError> {
         self.client.shutdown()?;
-        self.wait_for_exit()
+        self.wait_for_exit(EXIT_WAIT_MS)
     }
 
-    fn wait_for_exit(&mut self) -> Result<(), JlinkError> {
+    fn wait_for_exit(&mut self, limit_ms: u32) -> Result<(), JlinkError> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::{
             Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
@@ -107,15 +115,16 @@ impl WorkerAttachment {
         };
         // Wait on the exact child, avoiding the race between polling and checking
         // a separate deadline. Never terminate or resend a command after an ACK.
+        let started = Instant::now();
         // SAFETY: the child owns this synchronization handle for the entire wait.
-        let observed = unsafe { WaitForSingleObject(child.as_raw_handle(), 2_000) };
+        let observed = unsafe { WaitForSingleObject(child.as_raw_handle(), limit_ms) };
         let message = match observed {
             WAIT_OBJECT_0 => match child.wait() {
                 Ok(status) if status.success() => return Ok(()),
                 Ok(status) => format!("jlink-worker 在关闭期间异常退出：{status}"),
                 Err(error) => format!("无法读取 jlink-worker 退出状态：{error}"),
             },
-            WAIT_TIMEOUT => "jlink-worker 未在两秒正常关闭边界内退出".to_owned(),
+            WAIT_TIMEOUT => format!("jlink-worker 已确认关闭，但未在 {limit_ms} ms 内退出"),
             _ => format!(
                 "无法等待 jlink-worker 退出：{}",
                 std::io::Error::last_os_error()
@@ -123,6 +132,9 @@ impl WorkerAttachment {
         };
         let error = JlinkError::new(ErrorCode::WorkerUnavailable, message, false)
             .with_detail("worker_pid", json!(child.id()))
+            .with_detail("worker_shutdown_acknowledged", json!(true))
+            .with_detail("exit_wait_limit_ms", json!(limit_ms))
+            .with_detail("exit_wait_elapsed_ms", json!(started.elapsed().as_millis()))
             .with_detail("wait_result", json!(observed));
         Err(self.client.transport_error(error))
     }
@@ -797,7 +809,12 @@ mod tests {
             };
             super::write_ipc_frame(&mut file, &reply).unwrap();
             // The pipe response precedes process teardown, as in the real Worker.
-            std::thread::sleep(std::time::Duration::from_millis(150));
+            let delay = match mode.as_str() {
+                "slow" => 2300,
+                "historical" => 31_124,
+                _ => 150,
+            };
+            std::thread::sleep(std::time::Duration::from_millis(delay));
             if mode == "fail" {
                 std::process::exit(7);
             }
@@ -869,6 +886,7 @@ mod tests {
             dll_sha256: std::env::var("JLINK_TEST_DLL_SHA256").unwrap(),
         };
         let mut pending_at_ack = 0;
+        let mut exit_ms = Vec::new();
         for round in 0..20 {
             let mut worker = super::attach_or_spawn(&spec).unwrap();
             assert!(worker.spawned && worker.status.dll_loaded);
@@ -881,7 +899,9 @@ mod tests {
                 worker.client.disconnect().unwrap();
                 let child = worker.spawned_child_mut().unwrap();
                 pending_at_ack += usize::from(child.try_wait().unwrap().is_none());
-                worker.wait_for_exit().unwrap();
+                let started = std::time::Instant::now();
+                worker.wait_for_exit(super::EXIT_WAIT_MS).unwrap();
+                exit_ms.push(started.elapsed().as_millis());
             } else {
                 let process = worker
                     .spawned_child_mut()
@@ -896,38 +916,89 @@ mod tests {
             }
         }
         eprintln!(
-            "worker still running at IPC acknowledgement: {pending_at_ack}/10; after disconnect: 0/10"
+            "worker still running at IPC acknowledgement: {pending_at_ack}/10; after disconnect: 0/10; exit_wait_ms={exit_ms:?}"
         );
+    }
+
+    fn disconnect_peer(root: &std::path::Path, mode: &str) -> super::WorkerAttachment {
+        let (client, child) = spawn_peer(root, mode, true);
+        super::WorkerAttachment {
+            client,
+            spawned: true,
+            status: super::WorkerStatus {
+                worker_pid: child.id(),
+                parent_pid: std::process::id(),
+                probe_identity_hash: String::new(),
+                dll_loaded: false,
+                dll_sha256: String::new(),
+                connection_state: jlink_domain::ConnectionState::Connected,
+                target_state: jlink_domain::TargetState::Unknown,
+                target_id: None,
+                hss_active: mode == "reject",
+                validation_cached: false,
+                validation_runs: 0,
+                recovery_notifications: vec![],
+            },
+            child: Some(child),
+        }
+    }
+
+    #[test]
+    #[ignore = "simulates the 31.124 s Windows exit delay without a DLL or probe"]
+    fn historical_exit_delay_after_ack_succeeds() {
+        let root = tempfile::tempdir().unwrap();
+        let mut slot = Some(disconnect_peer(root.path(), "historical"));
+        let started = std::time::Instant::now();
+        super::WorkerAttachment::disconnect(&mut slot).unwrap();
+        eprintln!(
+            "acknowledged disconnect elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
+        assert!(slot.is_none());
+        assert!(root.path().join("done").exists());
+    }
+
+    #[test]
+    fn timeout_after_ack_does_not_kill_or_reuse_the_child() {
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        use windows_sys::Win32::{
+            Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let mut worker = disconnect_peer(root.path(), "timeout");
+        let process = worker
+            .spawned_child_mut()
+            .unwrap()
+            .as_handle()
+            .try_clone_to_owned()
+            .unwrap();
+        let mut slot = Some(worker);
+        let error = super::WorkerAttachment::disconnect_with_limit(&mut slot, 1).unwrap_err();
+        assert!(slot.is_none());
+        assert_eq!(error.code, ErrorCode::WorkerUnavailable);
+        assert!(!error.retryable);
+        let details = error.details.unwrap();
+        assert_eq!(details["worker_shutdown_acknowledged"], true);
+        assert_eq!(
+            details["wait_result"],
+            windows_sys::Win32::Foundation::WAIT_TIMEOUT
+        );
+        assert_eq!(details["exit_wait_limit_ms"], 1);
+        // SAFETY: the duplicated child handle outlives this bounded wait.
+        let result = unsafe { WaitForSingleObject(process.as_raw_handle(), super::EXIT_WAIT_MS) };
+        assert_eq!(result, WAIT_OBJECT_0);
+        assert!(root.path().join("done").exists());
     }
 
     #[test]
     fn disconnect_waits_for_exit_and_keeps_only_rejected_sessions() {
-        for mode in ["clean", "fail", "reject"] {
+        for mode in ["clean", "slow", "fail", "reject"] {
             let root = tempfile::tempdir().unwrap();
-            let (client, child) = spawn_peer(root.path(), mode, true);
-            let mut slot = Some(super::WorkerAttachment {
-                client,
-                spawned: true,
-                status: super::WorkerStatus {
-                    worker_pid: child.id(),
-                    parent_pid: std::process::id(),
-                    probe_identity_hash: String::new(),
-                    dll_loaded: false,
-                    dll_sha256: String::new(),
-                    connection_state: jlink_domain::ConnectionState::Connected,
-                    target_state: jlink_domain::TargetState::Unknown,
-                    target_id: None,
-                    hss_active: mode == "reject",
-                    validation_cached: false,
-                    validation_runs: 0,
-                    recovery_notifications: vec![],
-                },
-                child: Some(child),
-            });
+            let mut slot = Some(disconnect_peer(root.path(), mode));
             let result = super::WorkerAttachment::disconnect(&mut slot);
             assert_eq!(slot.is_some(), mode == "reject");
             match mode {
-                "clean" => {
+                "clean" | "slow" => {
                     result.unwrap();
                     assert!(root.path().join("done").exists());
                 }

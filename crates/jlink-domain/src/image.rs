@@ -905,6 +905,50 @@ fn is_sha256(value: &str) -> bool {
 mod tests {
     use super::*;
 
+    // IAR can append the program header table after an odd-sized payload.
+    fn iar_elf32(padding: u8) -> Vec<u8> {
+        let mut elf = vec![0; 52];
+        elf[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        elf[16..18].copy_from_slice(&2_u16.to_le_bytes()); // ET_EXEC
+        elf[18..20].copy_from_slice(&40_u16.to_le_bytes()); // EM_ARM
+        elf[20..24].copy_from_slice(&1_u32.to_le_bytes());
+        elf[28..32].copy_from_slice(&(56 + u32::from(padding)).to_le_bytes());
+        elf[40..42].copy_from_slice(&52_u16.to_le_bytes());
+        elf[42..44].copy_from_slice(&32_u16.to_le_bytes());
+        elf[44..46].copy_from_slice(&1_u16.to_le_bytes());
+        elf.extend_from_slice(&[1, 2, 3, 4]);
+        elf.resize(56 + usize::from(padding), 0);
+        // PT_LOAD, file offset, virtual/physical addresses, sizes, flags, alignment.
+        for word in [PT_LOAD, 52, 0x0800_0000, 0x0800_0000, 4, 4, 5, 4] {
+            elf.extend_from_slice(&word.to_le_bytes());
+        }
+        elf
+    }
+
+    #[test]
+    fn iar_elf_table_alignment_preserves_load_address_and_bytes() {
+        for padding in 0..4 {
+            let (segments, _, _) = parse_elf(&iar_elf32(padding)).unwrap();
+            assert_eq!(segments.len(), 1);
+            assert_eq!(segments[0].address(), 0x0800_0000);
+            assert_eq!(segments[0].data(), [1, 2, 3, 4]);
+        }
+    }
+
+    #[test]
+    fn iar_elf_rejects_invalid_entry_size_truncation_and_out_of_bounds_load() {
+        let mut invalid_size = iar_elf32(1);
+        invalid_size[42] = 31;
+        let mut truncated = iar_elf32(2);
+        truncated.pop();
+        let mut outside = iar_elf32(1);
+        let offset = outside.len() - 32 + 4;
+        outside[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        for data in [invalid_size, truncated, outside] {
+            assert_eq!(parse_elf(&data).unwrap_err().code, ErrorCode::ValueInvalid);
+        }
+    }
+
     #[test]
     fn verified_image_must_cover_every_load_byte_at_its_address() {
         let elf = FirmwareImage {

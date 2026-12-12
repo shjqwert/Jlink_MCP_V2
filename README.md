@@ -2,7 +2,9 @@
 
 通过 Codex 使用 SEGGER J-Link 调试 ARM Cortex-M 目标。Windows x64 Rust 实现，以独立 Worker 隔离 J-Link DLL 和目标会话。
 
-当前源码版本为 **1.2.6**。本版支持读取和采集具备明确整数底层类型且宽度一致的 IAR 枚举，修正 Z20K146M 原始地址 HSS 的 SRAMU 边界。活动录波用 `status` 查看进度，结束后用 `query` 查询。文件共享冲突返回 `OPERATION_CONFLICT`。
+当前源码版本为 **1.3.0**。模型根据当前工程、链接文件和设备脚本识别适配需求。Worker 复用已保存的型号、连接和 RAM 配置，重新编译不触发工程文件指纹检查。需要特殊处理时，可按工程保存[工程适配配置](INSTALL.md#工程适配配置)，也可维护[用户级设备规则](INSTALL.md#设备适配配置)。旧工程无需迁移。仅 Z20K146M 有内置规则，其他型号默认沿用厂商连接和 DLL 设备表。
+
+1.2.6 支持读取和采集具备明确整数底层类型且宽度一致的 IAR 枚举，修正 Z20K146M 原始地址 HSS 的 SRAMU 边界。活动录波用 `status` 查看进度，结束后用 `query` 查询。文件共享冲突返回 `OPERATION_CONFLICT`。
 
 1.2.5 修复 HSS 停止后继续读取、零样本误报完成和 Worker 退出交接问题。Z20K146M 运行中附加与烧录分开选择设备，连接时不再自动恢复非运行态目标。验证范围见[台架故障与回归检查](docs/jlink-bench-regressions.md)。
 

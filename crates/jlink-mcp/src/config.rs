@@ -271,6 +271,15 @@ pub struct ResolvedConfig {
     pub profile: FlashProfile,
 }
 
+impl ResolvedConfig {
+    pub(crate) fn has_device_conflict(&self) -> bool {
+        self.profile.conflicts.iter().any(|conflict| {
+            conflict.field == "target.device"
+                && conflict.severity == jlink_domain::ProfileConflictSeverity::Blocking
+        })
+    }
+}
+
 /// A discovered layer. It is intentionally explicit so discovery cannot silently
 /// override a configured value.
 pub type DiscoveredConfig = ConfigFile;
@@ -1108,23 +1117,7 @@ const fn profile_source_kind(source: ConfigSource) -> ProfileSourceKind {
 }
 
 fn validate_device(device: &str) -> Result<(), JlinkError> {
-    let normalized = device.trim().to_ascii_lowercase();
-    let compact: String = normalized
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .collect();
-    if normalized.is_empty()
-        || compact == "arm"
-        || compact.starts_with("cortexm")
-        || compact.starts_with("armcortexm")
-        || compact == "generic"
-        || normalized.contains("generic cortex")
-    {
-        return Err(config_error(
-            "target.device must name a concrete supported device, not a generic Cortex-M",
-        ));
-    }
-    Ok(())
+    jlink_domain::TargetConnectionSpec::validate_device(device)
 }
 
 fn validate_jlink_fields(jlink: &ResolvedJlink) -> Result<(), JlinkError> {

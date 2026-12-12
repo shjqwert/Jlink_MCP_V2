@@ -7,8 +7,8 @@ use std::{
 };
 
 use jlink_domain::{
-    ProfileConflict, ProfileConflictSeverity, TargetCapabilities, TargetInterface,
-    canonical_device_name,
+    ProfileConflict, ProfileConflictSeverity, TargetCapabilities, TargetConnectionSpec,
+    TargetInterface, canonical_device_name,
 };
 use object::{Object, ObjectSegment};
 use serde::Serialize;
@@ -73,15 +73,27 @@ pub fn discover_project(root: &Path) -> ProjectDiscovery {
     let mut loader_ram = None;
     let mut referenced_boards = BTreeSet::new();
     for path in files {
-        let Some(contents) = read_metadata(&path, &mut discovery.diagnostics) else {
-            continue;
-        };
         let source = display_path(root, &path);
         let extension = path
             .extension()
             .and_then(|value| value.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
+        // FLM is a binary loader. Its presence is diagnostic, never a text
+        // decoding failure or a source of device permissions.
+        if extension == "flm" {
+            discovery.diagnostics.push(DiscoveryDiagnostic {
+                code: "external_loader_metadata_only".to_owned(),
+                source,
+                detail:
+                    "CMSIS FLM is recorded as metadata and is not executed as a J-Link algorithm"
+                        .to_owned(),
+            });
+            continue;
+        }
+        let Some(contents) = read_metadata(&path, &mut discovery.diagnostics) else {
+            continue;
+        };
         match extension.as_str() {
             "xcl" => parse_xcl(
                 &contents,
@@ -98,9 +110,9 @@ pub fn discover_project(root: &Path) -> ProjectDiscovery {
             }
             "ewp" | "ewd" => {
                 for option in ["OGChipSelectEditMenu", "GFPUDeviceSlave", "CDevice"] {
-                    if let Some(device) = iar_option_state(&contents, option) {
+                    for device in iar_option_states(&contents, option) {
                         let token = device.split_whitespace().next().unwrap_or_default();
-                        if looks_like_concrete_device(token) {
+                        if token.chars().any(|c| c.is_ascii_alphabetic()) {
                             devices.push(candidate("target.device", token, &source, "iar-xml"));
                         }
                     }
@@ -129,13 +141,6 @@ pub fn discover_project(root: &Path) -> ProjectDiscovery {
                 &mut discovery.provenance,
                 &mut discovery.diagnostics,
             ),
-            "flm" => discovery.diagnostics.push(DiscoveryDiagnostic {
-                code: "external_loader_metadata_only".to_owned(),
-                source,
-                detail:
-                    "CMSIS FLM is recorded as metadata and is not executed as a J-Link algorithm"
-                        .to_owned(),
-            }),
             "launch" => discovery.diagnostics.push(DiscoveryDiagnostic {
                 code: "diagnostic_adapter".to_owned(),
                 source,
@@ -186,6 +191,23 @@ pub fn discover_project(root: &Path) -> ProjectDiscovery {
     discovery.provenance.extend(devices.iter().cloned());
     discovery.provenance.extend(interfaces.iter().cloned());
     discovery.provenance.extend(speeds.iter().cloned());
+    // Retain weak IDE defaults for inspection, but never choose them or let
+    // them conflict with a concrete target from a different metadata source.
+    devices.retain(|candidate| {
+        // IAR option blocks and J-Flash labels can also contain bare option
+        // names. Preserve the digit requirement for these two metadata types.
+        let concrete = TargetConnectionSpec::validate_device(&candidate.value).is_ok()
+            && (!matches!(candidate.adapter.as_str(), "iar-xml" | "segger-jflash")
+                || candidate.value.bytes().any(|b| b.is_ascii_digit()));
+        if !concrete {
+            discovery.diagnostics.push(DiscoveryDiagnostic {
+                code: "device_hint_only".to_owned(),
+                source: candidate.source.clone(),
+                detail: format!("{} 不能确定具体器件，已保留为线索", candidate.value),
+            });
+        }
+        concrete
+    });
     let selected_device = distinct_first(&devices);
     discovery.conflicts.extend(device_conflicts(&devices));
     let selected_interface =
@@ -302,7 +324,15 @@ fn read_metadata(path: &Path, diagnostics: &mut Vec<DiscoveryDiagnostic>) -> Opt
         });
         return None;
     }
-    fs::read_to_string(path).ok()
+    fs::read_to_string(path)
+        .map_err(|_| {
+            diagnostics.push(DiscoveryDiagnostic {
+                code: "metadata_unreadable".to_owned(),
+                source: path.display().to_string(),
+                detail: "无法读取文本元数据，请核对当前构建配置及链接记录".to_owned(),
+            });
+        })
+        .ok()
 }
 
 fn parse_xcl(
@@ -345,7 +375,7 @@ fn parse_jflash(
     let mut parsed = false;
     if let Some(device) = jflash_assignment(contents, "ChipName") {
         let device = device.trim_matches(['"', ' ', '\t']);
-        if looks_like_concrete_device(device) {
+        if !device.is_empty() {
             devices.push(candidate("target.device", device, source, "segger-jflash"));
             parsed = true;
         }
@@ -713,21 +743,17 @@ fn command_value<'a>(contents: &'a str, name: &str) -> Option<&'a str> {
     )
 }
 
-fn looks_like_concrete_device(value: &str) -> bool {
-    let canonical = canonical_device_name(value);
-    canonical.chars().any(|value| value.is_ascii_alphabetic())
-        && canonical.chars().any(|value| value.is_ascii_digit())
-        && !matches!(canonical.as_str(), "ARM7" | "ARM9" | "ARM11")
-}
-
 fn quoted_assignment<'a>(contents: &'a str, name: &str) -> Option<&'a str> {
     let tail = contents.split_once(&format!("{name}=\""))?.1;
     tail.split('"').next()
 }
 
-fn iar_option_state<'a>(contents: &'a str, option: &str) -> Option<&'a str> {
-    let tail = contents.split_once(&format!("<name>{option}</name>"))?.1;
-    between(tail, "<state>", "</state>").map(str::trim)
+fn iar_option_states<'a>(contents: &'a str, option: &str) -> impl Iterator<Item = &'a str> {
+    let tag = format!("<name>{option}</name>");
+    contents.split("</option>").filter_map(move |block| {
+        let (_, tail) = block.split_once(&tag)?;
+        between(tail, "<state>", "</state>").map(str::trim)
+    })
 }
 
 fn xml_attribute<'a>(line: &'a str, name: &str) -> Option<&'a str> {
@@ -755,6 +781,70 @@ fn display_path(root: &Path, path: &Path) -> String {
 mod tests {
     use super::discover_project;
     use std::fs;
+
+    #[test]
+    fn processor_hints_never_mask_a_concrete_device_or_become_the_target() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("old.xcl"),
+            "--device=Default\n--drv_interface=SWD",
+        )
+        .unwrap();
+        fs::write(root.path().join("old.jlink"), "Device=\"ARM7\"").unwrap();
+        fs::write(
+            root.path().join("old.uvprojx"),
+            "<Device>ARM Cortex-M33</Device>",
+        )
+        .unwrap();
+        let hints = discover_project(root.path());
+        let target = hints.config.target.unwrap();
+        assert_eq!(target.device, None);
+        assert_eq!(target.interface, Some(jlink_domain::TargetInterface::Swd));
+        assert_eq!(
+            hints
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "device_hint_only")
+                .count(),
+            3
+        );
+        assert!(hints.provenance.iter().any(|p| p.value == "ARM7"));
+        let option = |name: &str| {
+            format!(
+                "<option><name>OGChipSelectEditMenu</name><state>{name}\tVendor</state></option>"
+            )
+        };
+        let path = root.path().join("app.ewp");
+        fs::write(
+            &path,
+            option("Default") + &option("FPU") + &option("Z20K118N"),
+        )
+        .unwrap();
+        fs::write(root.path().join("opaque.ewd"), [0xff, 0xff]).unwrap();
+        fs::write(root.path().join("binary.FLM"), [0xff, 0xff]).unwrap();
+        let selected = discover_project(root.path());
+        assert!(
+            selected
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "external_loader_metadata_only" && d.source == "binary.FLM")
+        );
+        assert!(
+            selected
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "metadata_unreadable" && d.source.ends_with("opaque.ewd"))
+        );
+        assert_eq!(
+            selected.config.target.unwrap().device.as_deref(),
+            Some("Z20K118N")
+        );
+        assert!(selected.conflicts.is_empty());
+        fs::write(path, option("Z20K118N") + &option("Z20K118M")).unwrap();
+        let ambiguous = discover_project(root.path());
+        assert_eq!(ambiguous.conflicts.len(), 1);
+        assert_eq!(ambiguous.conflicts[0].rejected, "Z20K118M");
+    }
 
     #[test]
     fn discovers_iar_and_segger_candidates_without_executing_metadata() {

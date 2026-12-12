@@ -1,3 +1,7 @@
+mod adapters;
+use adapters::Adapters;
+pub use adapters::device_report;
+
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     marker::PhantomData,
@@ -286,21 +290,6 @@ struct DeviceInfo {
     core: u32,
 }
 
-impl DeviceInfo {
-    fn adjust_hss_read_ram(&mut self, device: &str) {
-        // 6.98a reports only the flash loader WorkRAM. Z20K146M.h defines
-        // SRAMU through 0x2001ffff. Do not override any other device/map,
-        // ordinary writes, or the independent profile check on each selector.
-        if device.eq_ignore_ascii_case("Z20K146M")
-            && self.ram_areas[0].address == 0x2000_0000
-            && self.ram_areas[0].size == 0x4000
-            && self.ram_areas[1..].iter().all(|area| area.size == 0)
-        {
-            self.ram_areas[0].size = 0x2_0000;
-        }
-    }
-}
-
 impl Default for DeviceInfo {
     fn default() -> Self {
         Self {
@@ -429,32 +418,24 @@ pub(crate) struct TargetObservation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ConnectionMode {
     Device,
-    RunningAttach,
+    RunningAttach(&'static str),
 }
 
 impl ConnectionMode {
-    fn for_debug(device: &str) -> Self {
-        // Z20K146M SetupTarget clears 16 KiB of SRAM including live .hfp_fast.
-        if device.trim().eq_ignore_ascii_case("Z20K146M") {
-            Self::RunningAttach
-        } else {
-            Self::Device
-        }
-    }
-
     fn dll_device(self, configured: &str) -> &str {
         match self {
-            Self::RunningAttach => "Cortex-M4",
+            Self::RunningAttach(core) => core,
             Self::Device => configured,
         }
     }
 
     fn check_attach(self, begin: bool, end: bool, state: TargetState) -> Result<(), JlinkError> {
-        if self == Self::RunningAttach && (begin || end || state != TargetState::Running) {
+        if matches!(self, Self::RunningAttach(_)) && (begin || end || state != TargetState::Running)
+        {
             return Err(JlinkError::new(
                 ErrorCode::TargetConnectFailed,
                 format!(
-                    "Z20K146M 运行中附加失败：状态 {state:?}，SRAM 初始化报告 begin={begin}, end={end}；未执行自动恢复"
+                    "{self:?} 运行中附加失败：状态 {state:?}，SRAM 初始化报告 begin={begin}, end={end}；未执行自动恢复"
                 ),
                 false,
             ));
@@ -472,6 +453,8 @@ pub(crate) struct DllGateway {
     module: HMODULE,
     api: Api,
     opened: bool,
+    adapters: Adapters,
+    project_device: Result<Option<String>, JlinkError>,
     connected_spec: Option<(TargetConnectionSpec, ConnectionMode)>,
     target_id: Option<u32>,
     // Keep the exact Start allocation alive until Stop returns. Do not rely
@@ -485,6 +468,7 @@ pub(crate) struct DllGateway {
 impl DllGateway {
     /// Loads one already identity-validated x64 DLL with restricted search paths.
     pub(crate) fn load(path: &Path) -> Result<Self, JlinkError> {
+        let adapters = Adapters::load()?;
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         // SAFETY: `wide` is NUL-terminated and remains alive for the synchronous call.
         let module = unsafe {
@@ -518,6 +502,8 @@ impl DllGateway {
             module,
             api,
             opened: false,
+            adapters,
+            project_device: Ok(None),
             connected_spec: None,
             target_id: None,
             hss_blocks: None,
@@ -525,6 +511,12 @@ impl DllGateway {
             path: path.to_path_buf(),
             _single_thread: PhantomData,
         })
+    }
+
+    pub(crate) fn bind_project(&mut self, captures: &Path) {
+        // Freeze the policy for this Worker. Surface errors on attach so that
+        // history, status and shutdown remain available without a valid rule.
+        self.project_device = self.adapters.load_project(captures);
     }
 
     /// Reports whether this gateway currently owns a loaded module.
@@ -777,13 +769,50 @@ impl DllGateway {
         Self::memory_map_from_info(&self.device_info(device)?)
     }
 
-    pub(crate) fn hss_read_memory_map(
+    pub(crate) fn check_hss_read_ranges(
         &mut self,
         device: &str,
-    ) -> Result<DeviceMemoryMap, JlinkError> {
-        let mut info = self.device_info(device)?;
-        info.adjust_hss_read_ram(device);
-        Self::memory_map_from_info(&info)
+        ranges: &[jlink_domain::MemoryRange],
+    ) -> Result<(), JlinkError> {
+        let info = self.device_info(device)?;
+        Self::check_hss_ram(&self.adapters, device, info, ranges)
+    }
+
+    fn check_hss_ram(
+        adapters: &Adapters,
+        device: &str,
+        mut info: DeviceInfo,
+        ranges: &[jlink_domain::MemoryRange],
+    ) -> Result<(), JlinkError> {
+        let policy = adapters.adjust_hss_read_ram(device, &mut info);
+        let describe = |error: JlinkError| {
+            let banks: Vec<_> = info
+                .ram_areas
+                .iter()
+                .take_while(|a| a.size != 0)
+                .map(|a| json!({"address":format!("0x{:X}", a.address), "length":a.size}))
+                .collect();
+            error
+                .with_detail("device", json!(device))
+                .with_detail("hss_ram_policy", json!(policy))
+                .with_detail("hss_ram_banks", json!(banks))
+        };
+        let map = Self::memory_map_from_info(&info).map_err(describe)?;
+        for &range in ranges {
+            let error = match map.classify(range) {
+                Ok(MemoryRegionKind::Ram) => continue,
+                Ok(_) => JlinkError::new(
+                    ErrorCode::AddressOutOfRange,
+                    "原始地址 HSS 范围不在有效 RAM 分区内，请核对当前链接配置和工程适配",
+                    false,
+                ),
+                Err(error) => error,
+            };
+            return Err(describe(error)
+                .with_detail("address", json!(format!("0x{:X}", range.address())))
+                .with_detail("length", json!(range.length())));
+        }
+        Ok(())
     }
 
     fn memory_map_from_info(info: &DeviceInfo) -> Result<DeviceMemoryMap, JlinkError> {
@@ -828,6 +857,26 @@ impl DllGateway {
             ));
         }
         DeviceMemoryMap::new(regions)
+    }
+
+    fn checked_device_info(
+        &mut self,
+        device: &str,
+        mode: ConnectionMode,
+    ) -> Result<DeviceInfo, JlinkError> {
+        let chip = self.device_info(device)?;
+        if let ConnectionMode::RunningAttach(core) = mode {
+            let generic = self.device_info(core)?;
+            // Compare database core types, not the optional target-specific core_id.
+            if chip.core == 0 || chip.core != generic.core {
+                return Err(JlinkError::new(
+                    ErrorCode::ConfigInvalid,
+                    format!("设备库无法确认 {device} 与 {core} 的内核一致"),
+                    false,
+                ));
+            }
+        }
+        Ok(chip)
     }
 
     fn device_info(&mut self, device: &str) -> Result<DeviceInfo, JlinkError> {
@@ -1258,7 +1307,10 @@ impl DllGateway {
         &mut self,
         spec: &TargetConnectionSpec,
     ) -> Result<TargetObservation, JlinkError> {
-        self.open_with_mode(spec, ConnectionMode::for_debug(spec.device()))
+        let mode = self
+            .adapters
+            .project_mode(spec.device(), &self.project_device)?;
+        self.open_with_mode(spec, mode)
     }
 
     fn open_with_mode(
@@ -1276,10 +1328,7 @@ impl DllGateway {
         }
         // Unknown names can open a modal picker in older DLLs despite SuppressGUI.
         // Validate against this DLL's database before opening or selecting a probe.
-        self.device_info(spec.device())?;
-        if mode == ConnectionMode::RunningAttach {
-            self.device_info(mode.dll_device(spec.device()))?;
-        }
+        self.checked_device_info(spec.device(), mode)?;
         self.exec_command("SuppressGUI = 1")?;
         // SAFETY: the unique gateway serializes calls using the frozen 6.98a ABI.
         let selected = unsafe { (self.api.select_probe)(spec.probe_serial()) };
@@ -2624,59 +2673,127 @@ mod tests {
             gateway
         }
 
+        fn bind_stm32_project(gateway: &mut DllGateway) {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join(".jlink-mcp");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(
+                dir.join("device-adapter.toml"),
+                r#"
+                        [device]
+                        name = "STM32F103C8"
+                        running_attach = "generic_core"
+                        core = "Cortex-M3"
+                    "#,
+            )
+            .unwrap();
+            gateway.bind_project(&dir.join("captures"));
+            let other =
+                TargetConnectionSpec::new("S32K144", TargetInterface::Swd, 1000, Some(123), None)
+                    .unwrap();
+            TRACE.lock().unwrap().clear();
+            assert!(
+                matches!(gateway.open_target(&other), Err(e) if e.code == ErrorCode::ConfigInvalid)
+            );
+            assert!(TRACE.lock().unwrap().is_empty());
+        }
+
         #[test]
         #[ignore = "requires 6.98a device database only; probe and target functions are stubbed"]
         fn z20k146m_program_handoff_is_single_and_requires_halted_identity() {
-            let spec =
-                TargetConnectionSpec::new("Z20K146M", TargetInterface::Swd, 1000, Some(123), None)
-                    .unwrap();
             let mut gateway = stub_gateway();
-            for changed in [false, true] {
-                HALTED.store(false, SeqCst);
-                TRACE.lock().unwrap().clear();
-                gateway.open_target(&spec).unwrap();
-                let mut facts = ProgramExecutionFacts::new();
-                assert!(gateway.prepare_flash_operation(&mut facts).is_err());
-                assert!(!facts.side_effect_dispatched);
-                if changed {
-                    ID.store(43, SeqCst);
+            gateway.adapters = super::super::Adapters::builtin().unwrap();
+            gateway
+                .adapters
+                .extend(
+                    r#"
+                [[device]]
+                name = "S32K144"
+                running_attach = "generic_core"
+                core = "Cortex-M4"
+            "#,
+                )
+                .unwrap();
+            let wrong = TargetConnectionSpec::new(
+                "STM32F103C8",
+                TargetInterface::Swd,
+                1000,
+                Some(123),
+                None,
+            )
+            .unwrap();
+            TRACE.lock().unwrap().clear();
+            let Err(mismatch) = gateway.open_with_mode(
+                &wrong,
+                super::super::ConnectionMode::RunningAttach("Cortex-M4"),
+            ) else {
+                panic!("mismatched core accepted")
+            };
+            assert_eq!(mismatch.code, ErrorCode::ConfigInvalid);
+            assert!(TRACE.lock().unwrap().is_empty());
+            for (device, core) in [
+                ("Z20K146M", "Cortex-M4"),
+                ("S32K144", "Cortex-M4"),
+                ("STM32F103C8", "Cortex-M3"),
+            ] {
+                if device == "STM32F103C8" {
+                    bind_stm32_project(&mut gateway);
                 }
-                let result = gateway.select_program_device(&spec, &mut facts);
-                assert!(facts.side_effect_dispatched);
-                if changed {
-                    assert_eq!(result.unwrap_err().code, ErrorCode::TargetConnectFailed);
-                } else {
-                    assert!(result.unwrap());
-                    assert!(!gateway.select_program_device(&spec, &mut facts).unwrap());
+                let attached = format!("device = {core}");
+                let spec =
+                    TargetConnectionSpec::new(device, TargetInterface::Swd, 1000, Some(123), None)
+                        .unwrap();
+                let selected = format!("device = {device}");
+                for changed in [false, true] {
+                    ID.store(42, SeqCst);
+                    HALTED.store(false, SeqCst);
+                    TRACE.lock().unwrap().clear();
+                    gateway.open_target(&spec).unwrap();
+                    let mut facts = ProgramExecutionFacts::new();
+                    assert!(gateway.prepare_flash_operation(&mut facts).is_err());
+                    assert!(!facts.side_effect_dispatched);
+                    if changed {
+                        ID.store(43, SeqCst);
+                    }
+                    let result = gateway.select_program_device(&spec, &mut facts);
+                    assert!(facts.side_effect_dispatched);
+                    if changed {
+                        assert_eq!(result.unwrap_err().code, ErrorCode::TargetConnectFailed);
+                    } else {
+                        assert!(result.unwrap());
+                        assert!(!gateway.select_program_device(&spec, &mut facts).unwrap());
+                    }
+                    gateway.close_target();
+                    assert_eq!(
+                        *TRACE.lock().unwrap(),
+                        [
+                            attached.as_str(),
+                            "connect",
+                            "halt",
+                            "close",
+                            selected.as_str(),
+                            "connect",
+                            "close"
+                        ]
+                    );
                 }
-                gateway.close_target();
-                assert_eq!(
-                    *TRACE.lock().unwrap(),
-                    [
-                        "device = Cortex-M4",
-                        "connect",
-                        "halt",
-                        "close",
-                        "device = Z20K146M",
-                        "connect",
-                        "close"
-                    ]
-                );
             }
         }
     }
     #[test]
     fn z20k146m_uses_core_only_for_running_attach() {
-        use super::ConnectionMode::{Device, RunningAttach};
+        use super::ConnectionMode::Device;
+        let adapters = super::Adapters::builtin().unwrap();
+        let running = super::ConnectionMode::RunningAttach("Cortex-M4");
         for name in ["Z20K146M", " z20k146m "] {
-            assert_eq!(super::ConnectionMode::for_debug(name), RunningAttach);
-            assert_eq!(RunningAttach.dll_device(name), "Cortex-M4");
+            assert_eq!(adapters.mode(name).unwrap(), running);
+            assert_eq!(running.dll_device(name), "Cortex-M4");
             assert_eq!(Device.dll_device(name), name);
         }
         for name in ["Z20K146MC", "Z20K118N", "S32K144"] {
-            assert_eq!(super::ConnectionMode::for_debug(name), Device);
+            assert_eq!(adapters.mode(name).unwrap(), Device);
         }
-        RunningAttach
+        running
             .check_attach(false, false, TargetState::Running)
             .unwrap();
         for state in [
@@ -2685,7 +2802,7 @@ mod tests {
             TargetState::Unknown,
         ] {
             assert!(
-                !RunningAttach
+                !running
                     .check_attach(false, false, state)
                     .unwrap_err()
                     .retryable
@@ -2693,7 +2810,7 @@ mod tests {
         }
         for markers in [(true, false), (false, true), (true, true)] {
             assert!(
-                RunningAttach
+                running
                     .check_attach(markers.0, markers.1, TargetState::Running)
                     .is_err()
             );
@@ -2798,6 +2915,45 @@ mod tests {
     }
 
     #[test]
+    fn raw_hss_reports_effective_banks_and_does_not_expand_mismatched_ram() {
+        let adapters = super::Adapters::builtin().unwrap();
+        let mut info = super::DeviceInfo::default();
+        info.flash_areas[0].size = 0x0010_0000;
+        info.ram_areas[0] = super::DeviceArea {
+            address: 0x2000_0000,
+            size: 0x4000,
+        };
+        let phase = MemoryRange::raw(0x2000_60e8, 1).unwrap();
+        DllGateway::check_hss_ram(&adapters, "Z20K146M", info, &[phase]).unwrap();
+        for (name, size, address, policy, effective) in [
+            ("Other", 0x4000, 0x2000_60e8, "database", 0x4000),
+            (
+                "Z20K146M",
+                0x2000,
+                0x2000_60e8,
+                "native_ram_mismatch",
+                0x2000,
+            ),
+            (
+                "Z20K146M",
+                0x4000,
+                0x2002_0000,
+                "adapter_applied",
+                0x0002_0000,
+            ),
+        ] {
+            info.ram_areas[0].size = size;
+            let range = MemoryRange::raw(address, 1).unwrap();
+            let error = DllGateway::check_hss_ram(&adapters, name, info, &[range]).unwrap_err();
+            assert_eq!(error.code, ErrorCode::AddressOutOfRange);
+            let details = error.details.unwrap();
+            assert_eq!(details["hss_ram_policy"], policy);
+            assert_eq!(details["hss_ram_banks"][0]["length"], effective);
+            assert_eq!(details["device"], name);
+        }
+    }
+
+    #[test]
     fn hss_workram_exception_is_exact_and_bounded() {
         let mut info = super::DeviceInfo::default();
         info.flash_areas[0].size = 0x0010_0000;
@@ -2805,13 +2961,14 @@ mod tests {
             address: 0x2000_0000,
             size: 0x4000,
         };
-        info.adjust_hss_read_ram("Z20K146MC");
+        let adapters = super::Adapters::builtin().unwrap();
+        adapters.adjust_hss_read_ram("Z20K146MC", &mut info);
         assert_eq!(info.ram_areas[0].size, 0x4000);
         let mut other = info;
         other.ram_areas[1].size = 1;
-        other.adjust_hss_read_ram("Z20K146M");
+        adapters.adjust_hss_read_ram("Z20K146M", &mut other);
         assert_eq!(other.ram_areas[0].size, 0x4000);
-        info.adjust_hss_read_ram("Z20K146M");
+        adapters.adjust_hss_read_ram("Z20K146M", &mut info);
         let map = DllGateway::memory_map_from_info(&info).unwrap();
         let classify = |addr, len| map.classify(MemoryRange::new(addr, len).unwrap());
         assert_eq!(classify(0x2000_60e8, 1).unwrap(), MemoryRegionKind::Ram);
@@ -2840,8 +2997,7 @@ mod tests {
             let map = gateway.device_memory_map(&device).unwrap();
             let phase = MemoryRange::raw(0x2000_60e8, 1).unwrap();
             assert_eq!(map.classify(phase).unwrap(), MemoryRegionKind::Mmio);
-            let hss = gateway.hss_read_memory_map(&device).unwrap();
-            assert_eq!(hss.classify(phase).unwrap(), MemoryRegionKind::Ram);
+            gateway.check_hss_read_ranges(&device, &[phase]).unwrap();
             assert_eq!(
                 gateway
                     .device_memory_map(&device)

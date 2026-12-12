@@ -1,10 +1,78 @@
-# J-Link MCP V1.2.6 预编译包
+# J-Link MCP V1.3.0 预编译包
 
 本包部署 Windows x64 MCP 主程序、同版本 Worker 和 Codex 插件。**用户电脑不需要 Rust、Cargo、MSVC、Windows SDK、Git 或源代码。** 安装脚本仅需 Windows 自带的 64 位 PowerShell 5.1；不会安装其他脚本运行时。
 
-V1.2.6 使用 Z20K146M 时请保留实际芯片型号。运行中附加要求目标已运行，独立校验沿用当前会话。首次烧录或擦除会暂停目标并切换至芯片专用连接。该切换已通过主机模拟，尚待实机验收。
+V1.3.0 使用 Z20K146M 时请保留实际芯片型号。运行中附加要求目标已运行，独立校验沿用当前会话。首次烧录或擦除会暂停目标并切换至芯片专用连接。该切换已通过主机模拟，尚待实机验收。
 
 V1.1.0 已验证 Windows x64 / Codex / SWD / Z20K146MC / J-Link 9.64 / 1 MHz。P1-18 已实现但未完成专项验证；原 S32K118/J-Link 6.98a 的 P0-12 根因仍未由本版关闭。JTAG、其他客户端和 ARM64 未通过本次发布门禁；正式状态以对应版本的 Release 说明为准。
+
+## 工程适配配置
+
+首次进入工程时先用 `jlink_target.config_get` 查看来源、冲突和诊断。IAR 的多个配置会分别提供线索。`ARM7`、`Default` 和通用 Cortex-M 内核仅保留在来源与诊断中。若出现多个具体型号、`metadata_unreadable` 或 `configured_device_mismatch`，模型核对当前 EWP 配置、实际 MAP 的 `--config`、相应 ICF 和 SDK。未解决的具体型号冲突阻止连接。已明确设置的型号优先，发现不一致时先核对再使用。不得删除后缀或借用相近芯片。
+
+### 连接前离线检查
+
+同版本安装目录的 `bin\jlink-worker.exe --device-report` 接收标准输入中的单个 UTF-8 JSON 对象，最多 64 KiB。它只读取本机设备库和适配规则，不选择探针、不创建会话、不写工程，不增加 MCP 工具。使用已核对的安装路径和可信 DLL 摘要，勿执行固件工程提供的程序。以下输入仅说明字段格式。
+
+```json
+{
+  "device": "Example-M7",
+  "project_root": "D:\\Firmware\\Example",
+  "dll_path": "C:\\SEGGER\\JLink\\JLink_x64.dll",
+  "dll_sha256": "<已核实的 64 位十六进制摘要>"
+}
+```
+
+1. 先检查完整型号是否在设备库内。失败时查看 JSON 中的 `error`，缺失型号需核对厂商支持包。核实后在允许编辑的工程中用 `config_set` 的 `project` 作用域保存 `target.device`，仅临时使用时选 `session`。重新读取配置确认生效。
+2. 比较 `native_ram`、`hss_ram_banks` 与预期读取的完整区间。`database` 表示使用原表，`adapter_applied` 表示适配生效，`native_ram_mismatch` 表示原表不符合已有规则，仍采用原表，需人工或模型复核。
+3. 仅在缺少已独立确认的 RAM 时，向同一输入追加 `"confirmed_ram":[{"address":536870912,"length":8192}]`，这里的数字为示例。地址和字节长度均为无符号整数。程序保留原分区，拒绝无原表、越界、重叠及冲突规则。已覆盖时 `suggested_toml` 为空。模型核对非空建议后，在授权范围内保存到下述工程文件，不覆盖已有规则。
+4. 重新运行不含 `confirmed_ram` 的检查，确认整个读取区间在同一有效 RAM 分区。另用 `config_set` 维护最小必要的 `profile.readable_ram` 白名单，更新时保留已批准的条目。用 `jlink_hss.plan` 核对类型、长度及白名单。离线计划不验证设备库和实物，设备库检查也不扩大普通读写或烧录权限。
+
+### 工程文件与复用
+
+普通工程和已内置的 Z20K146M 无需额外配置。需要特殊处理时，模型根据当前构建和芯片资料，在工程根目录保存一个 UTF-8 文件 `.jlink-mcp/device-adapter.toml`。以下为虚构型号，实际参数须根据当前工程确定。
+
+```toml
+[device]
+name = "Example-M7"
+running_attach = "generic_core"
+core = "Cortex-M7"
+
+[[device.ram]]
+address = 0x20000000
+length = 0x20000
+```
+
+- 每个工程指定一个完整型号。仅调整连接时省略 RAM，沿用厂商连接时省略 `running_attach` 和 `core`。多段 RAM 分别填写 `[[device.ram]]`，长度单位为字节，保留分区间空洞。下节的内核、地址边界和项目白名单限制同样适用。
+- 工程配置可省略 `expected_ram`。此时 DLL 必须报告非空 RAM 表，配置须完整覆盖各原生分区，否则仍用原表。填写 `expected_ram` 时按下节的精确匹配规则执行。已有内置或用户级规则的芯片沿用其限制，工程不能覆盖冲突项。原始地址 HSS 的每次读取仍受 `profile.readable_ram` 限制。
+- 新 Worker 启动时读取一次配置（最多 64 KiB），正常断开并启动新 Worker 后更新。连接前拒绝无效配置或型号冲突。配置文件随工程复制后也会生效，首次使用外来工程时须核对其型号、连接策略和内存范围。配置本身不授予硬件操作权限。
+- 业务修改、调参、增删源文件或重新编译无需重新适配。更换芯片、发现内存布局或厂商脚本变化、发生适配错误或用户要求重新识别时，重新核对实际使用的链接文件、SDK 和设备脚本。工程文件无需摘要或单独授权。DLL 身份和目标固件一致性仍按原流程验证。
+
+## 设备适配配置
+
+默认无需创建文件。仅在确认厂商脚本会影响正在运行的固件，或已核实 DLL 上报的 WorkRAM 小于实际 SRAM 时，在用户目录创建 `%LOCALAPPDATA%\jlink-mcp\device-adapters.toml`。此文件影响当前用户的所有工程。Worker 启动时读取一次，在活动采集结束、正常断开并启动新 Worker 后生效。项目里的同名文件不会生效。
+
+以下为虚构型号的格式示例。按实际设备核对后填写。每个完整型号使用一个 `[[device]]`，可仅配置连接或仅配置 RAM。
+
+```toml
+[[device]]
+name = "Example-M7"
+running_attach = "generic_core"
+core = "Cortex-M7"
+
+[[device]]
+name = "Example-Split"
+expected_ram = [{ address = 0x20000000, length = 0x1000 }]
+ram = [
+  { address = 0x20000000, length = 0x4000 },
+  { address = 0x24000000, length = 0x8000 },
+]
+```
+
+- `name` 与实际 `target.device` 完整匹配，忽略 ASCII 大小写，保留后缀和分隔符。禁止通配符、重名和覆盖内置 Z20K146M。文件存在但解析或校验失败时 Worker 拒绝启动，修正配置后再使用。
+- 省略 `running_attach` 或设为 `device` 时使用厂商连接，不填 `core`。选用 `generic_core` 时须同时指定 `Cortex-M0`、`Cortex-M0+`、`Cortex-M3`、`Cortex-M4`、`Cortex-M7`、`Cortex-M23`、`Cortex-M33`、`Cortex-M55` 或 `Cortex-M85` 之一。DLL 必须识别两者并报告相同的非零内核类型。仍需核实厂商初始化、调试权限与多核选择条件。运行中附加失败不会自动切回厂商连接。首次烧录或擦除仍须暂停、切回真实型号并核对身份。
+- `expected_ram` 填当前 DLL 报告的全部 RAM 分区，`ram` 填按芯片手册、SDK 和工程链接布局核实的完整分区，长度单位为字节。两表各最多 32 段，限于 `[0x1FFF0000, 0x40000000)`，不得重叠或跨越 Flash，修正表须完整覆盖原分区。DLL 表不匹配时保留原表。不要把分区之间的空洞、外设、别名或保留区写成 RAM。
+- 该修正只影响 HSS 原始地址读取。请求仍须完整位于一段有效 RAM 和项目 `profile.readable_ram` 白名单内。ELF 中出现某地址不会自动扩大权限。普通读写、Flash 和烧录工作区不使用修正表。
 
 ## 用户自行准备
 
@@ -16,7 +84,7 @@ V1.1.0 已验证 Windows x64 / Codex / SWD / Z20K146MC / J-Link 9.64 / 1 MHz。P
 
 ## 下载和安装
 
-1. 从可信的仓库 Release 取得 `jlink-mcp-V1.2.6-windows-x64.zip` 与 `.zip.sha256`。使用 `Get-FileHash <ZIP路径> -Algorithm SHA256` 与可信发布页的值核对；同来源的可修改摘要只能帮助检错，不能独立认证发布者。本版未进行代码签名。
+1. 从可信的仓库 Release 取得 `jlink-mcp-V1.3.0-windows-x64.zip` 与 `.zip.sha256`。使用 `Get-FileHash <ZIP路径> -Algorithm SHA256` 与可信发布页的值核对；同来源的可修改摘要只能帮助检错，不能独立认证发布者。本版未进行代码签名。
 2. 解压完整目录，保留 `.agents`、`.codex-plugin` 等目录；不要仅复制 EXE。
 3. 关闭本工具正在运行的 Codex 任务/HSS 会话。在普通权限的 64 位 PowerShell 中进入解压根目录，执行：
 
@@ -25,7 +93,7 @@ V1.1.0 已验证 Windows x64 / Codex / SWD / Z20K146MC / J-Link 9.64 / 1 MHz。P
    ```
 
    `RemoteSigned` 只作用于本次子进程，不修改全局策略，也不能覆盖组织组策略。若 Windows 将从网络下载的脚本标记为阻止，先核对来源和摘要，再由用户对该包的三个 `.ps1` 文件使用文件属性“解除锁定”或 `Unblock-File`；不要关闭安全软件或绕过组织策略。
-4. 安装结果应包含版本 `1.2.6`、deployment 路径和 `segger_managed: false`。打开新的 Codex 任务，确认只出现本插件固定的六工具。
+4. 安装结果应包含版本 `1.3.0`、deployment 路径和 `segger_managed: false`。打开新的 Codex 任务，确认只出现本插件固定的六工具。
 
 安装包位于其他目录时，可以给安装器传 `-PackageDirectory <完整发布包目录>`。从源码树直接运行安装器不会编译，必须先在开发机生成包。`-SkipBuild` 为旧调用保留，但不再改变任何行为；裸 `-BinaryDirectory` 不作为发布包接受。
 
@@ -45,7 +113,7 @@ DLL 身份属于工程基线，用户级配置不能覆盖 DLL 路径/版本/哈
 jlink-mcp/
   current.json                        当前完整 deployment 的原子指针
   install.lock                        安装/启动互斥锁文件
-  deployments/1.2.6-<16位摘要前缀>/     成套 EXE、插件、marketplace 和安装资料
+  deployments/1.3.0-<16位摘要前缀>/     成套 EXE、插件、marketplace 和安装资料
   transactions/                       本机安装及恢复记录
 ```
 

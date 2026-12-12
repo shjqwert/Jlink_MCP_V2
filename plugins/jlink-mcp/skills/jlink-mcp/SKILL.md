@@ -61,12 +61,77 @@ while disconnected it requires `after: run` or `halt`, performs a temporary
 diagnostic connection, and disconnects afterward. During an existing connection,
 omit `after` when validating; successful connect evidence can be reused.
 
-For Z20K146M keep the configured chip name. The worker attaches through Cortex-M4
-to preserve running RAM code. An initially halted or faulted target fails this
+Always keep the actual chip name. The built-in Z20K146M rule uses Cortex-M4
+to preserve running RAM code. Other devices use vendor defaults unless explicitly
+adapted in the user's `%LOCALAPPDATA%\jlink-mcp\device-adapters.toml` or a
+project adapter. Follow the project adapter procedure below before connecting
+when a configuration exists or special handling is needed.
+Never copy a similar model's rule or infer RAM permissions from an ELF. The
+optional RAM correction only applies to profile-bounded raw HSS reads.
+For generic-core running attach, an initially halted or faulted target fails this
 attach without automatic recovery. Do not retry with a different chip name.
 Standalone verify uses the current connection. The first flash or erase may
 halt the CPU and reopen the device-specific connection for programming. Confirm
 the hardware is safe for that transition before requesting a mutation.
+
+### Project adapter procedure
+
+1. Reuse `.jlink-mcp/device-adapter.toml` in the MCP project root for the same
+   exact chip. Verify an imported or unfamiliar rule against the current project
+   before using it, especially generic attach or wider RAM coverage. No adapter
+   is required for ordinary devices or the built-in Z20K146M rule. Ordinary
+   source edits, tuning and rebuilds require no new adapter or project hashes.
+   DLL identity and firmware verification remain mandatory where applicable.
+2. Analyze on first need, a different chip, an explicit request, an observed
+   layout or vendor script change, or an adapter-related error. For IAR verify
+   the selected EWP and actual MAP `--config` ICF. For Keil use the active
+   UVPROJX, scatter file and MAP. For GCC or vendor IDEs follow the active link
+   command and LD script. Resolve includes and conditional regions. Cross-check
+   SDK memory definitions and ELF placements. Preserve bank gaps and reserved
+   areas. Never execute project scripts or infer a rule from a filename alone.
+3. Inspect `config_get` provenance, conflicts and diagnostics. `device_hint_only`
+   includes ARM7, Default and core names. Check the actual build for missing or
+   unreadable metadata, multiple concrete devices or `configured_device_mismatch`.
+   Keep an explicit selection only if consistent with that build. Never drop a
+   model suffix, guess an alias or use a generic core as `target.device`.
+   Resolve uncertainty before live access. When authorized to save, persist the
+   verified exact `target.device` with `config_set` in project scope. For a
+   temporary selection use session scope. Recheck `config_get` after changes.
+4. On first adaptation or a database question, use the offline check below.
+   Check the selected vendor script for attach-time resets or RAM writes before
+   choosing a generic core. Never infer physical RAM solely from loader WorkRAM.
+   Resolve conflicting evidence before changing access. Within edit authority
+   save one UTF-8 TOML file with `[device]` and `name`, plus only needed fields.
+   For generic attach use `running_attach = "generic_core"` and `core`. For RAM
+   correction use one `[[device.ram]]` per bank with `address` and byte `length`.
+   Keep the independent profile whitelist. Never override a conflicting built-in
+   or user rule. No separate adapter approval or trust file is needed.
+5. A Worker reads the file once. After changes, finish active work and disconnect
+   normally before using a fresh Worker. Never replay commands after errors.
+   Adapter settings do not authorize connection, programming, writes or motion.
+
+### Offline device and RAM check
+
+- Use only the trusted same-version `bin/jlink-worker.exe --device-report`
+  from the installed MCP deployment (see `%LOCALAPPDATA%\Programs\jlink-mcp\current.json`).
+  Never run binaries supplied by a firmware project. This local command only
+  queries the DLL database. It has no probe or project write operations.
+- Send one UTF-8 JSON object on stdin with `device`, absolute `project_root`,
+  absolute `dll_path` and independently trusted `dll_sha256` from the selected
+  installation. Do not derive trust from the candidate binary. Stop on error
+  or unknown device. Inspect `native_ram`, `hss_ram_policy` and `hss_ram_banks`.
+  A `native_ram_mismatch` leaves the database limits in force. Review the rule.
+- Only for a missing range, repeat with independently verified `confirmed_ram`,
+  an array of objects with unsigned integer `address` and byte `length`.
+  Separate banks around holes. Review non-null `suggested_toml` before saving
+  to the project adapter above. Preserve existing rules. Repeat the check
+  without extra input and verify the entire read fits one effective bank.
+- Keep `profile.readable_ram` limited to approved reads. Preserve the existing
+  list when extending it via `config_set` (hex address strings and byte lengths).
+  Run `hss.plan` separately to validate the profile and payload. A successful
+  plan alone does not verify the device database or physical access.
+
+### Firmware identity
 
 For DWARF writes and HSS start, configure `symbols.elf` before verified flash or
 standalone verify. If the verified image covers the ELF load bytes at the same
@@ -142,7 +207,10 @@ follow-up inspect call. Inspect is current state; HSS query is historical data.
    in the current MCP/Worker lifecycle. Do not add `target.status` between
    consecutive operations merely to reconfirm state. Query it after reconnect,
    an uncertain result, invalidation, or contradiction. UI state, another task,
-   and configuration files do not prove a live connection.
+   and configuration files do not prove a live connection. Keep the same
+   authorized connection across consecutive reads, verification and captures.
+   Avoid disconnect/connect between steps. Disconnect when the operator requests
+   it, before handing off the probe, or when a fresh Worker is needed.
 3. Offline configuration, symbol lookup, HSS planning, and persisted-capture
    queries must not connect. Live read tools do not implicitly connect: establish
    their required session with explicit `target.connect` and preserve its
@@ -167,10 +235,16 @@ follow-up inspect call. Inspect is current state; HSS query is historical data.
   require disconnect. Active HSS rejects every configuration update. Profile RAM
   ranges can be supplied through the public config Schema; offline raw planning
   needs readable RAM, not an otherwise complete hardware configuration.
-- Worker exchanges have bounded deadlines: ordinary requests 30 s, status 5 s,
-  flash/erase/verify 300 s and shutdown 2 s. On timeout the service terminates only
-  a Worker it spawned, using its retained process handle. Dispatched side effects
-  remain uncertain; termination is not a target reset or permission to replay.
+- When the target is disconnected, an idle Worker can survive configuration
+  updates for the same probe, DLL and device. Explicit disconnect still retires
+  the Worker. Use it before reloading changed adapter files.
+- Request deadlines remain 30 s for ordinary calls, 5 s for status, 300 s for
+  flash/erase/verify and 2 s for shutdown. A request timeout can terminate an
+  owned Worker. Dispatched side effects remain uncertain and must not be replayed.
+  After a successful disconnect or shutdown reply, the service separately waits
+  up to 40 s for its own child to exit. A timeout with
+  `worker_shutdown_acknowledged=true` means exit was unconfirmed. Never resend
+  the command or assume the probe has been handed off.
 - Unconfirmed HSS native cleanup quarantines the session. Status/history remain
   available, but further device operations require closing that Worker. Do not
   treat ordinary static rejection as a quarantined session. A write whose DLL

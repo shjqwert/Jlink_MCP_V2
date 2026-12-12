@@ -1,0 +1,8 @@
+# Exact device names only. SetupTarget clears live SRAM on this vendor script.
+# 6.98a WorkRAM vs SRAMU in Z20K146M.h and Z20K146M_sram.icf.
+[[device]]
+name = "Z20K146M"
+running_attach = "generic_core"
+core = "Cortex-M4"
+expected_ram = [{address = 0x20000000, length = 0x4000}]
+ram = [{address = 0x20000000, length = 0x20000}]

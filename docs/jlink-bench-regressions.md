@@ -32,7 +32,15 @@
 
 检查 [采集状态机](../crates/jlink-worker/src/hss.rs)、[Worker 生命周期](../crates/jlink-worker/src/runtime.rs) 和 [客户端](../crates/jlink-mcp/src/worker_client.rs)。此前单次反向运动 6 次交叉写入全部成功，属于附加方案变更前的证据。速度模式失联后不得依赖软件停机。运动需独立安全条件和当次授权。
 
-**断开超时仍有独立复现。** 正式集成后，无探针的 `real_worker_disconnect_handoff_without_target` 有通过也有超时。一次超时的 PID 50156 已记录 `FreeLibrary` 返回 1，Windows 进程句柄等待仍返回 258。该时点唯一线程的转储显示进程位于 `LdrShutdownProcess`，经第三方模块进入 `SleepEx`。这是一次进程退出延迟的证据，不能解释此前 USB 移除或所有超时。排查时对齐同一 PID 的 Close、FreeLibrary、等待结果和退出堆栈。两秒内未确认自建进程正常退出仍返回失败，不重发断开，不把 DLL 卸载成功当作进程已退出。
+### 已应答后的进程退出延迟与复用
+
+无探针测试中，PID 50156 已记录 `FreeLibrary` 返回 1，Windows 等待进程句柄仍返回 258。另一次 PID 6036 在应答后约 31.124 秒正常退出。两份转储的唯一线程均处于 `LdrShutdownProcess`，经第三方模块进入 `SleepEx`。这可以解释本机原有的两秒退出等待误报，不能证明所有超时同源，也不能解释 USB 移除或 HSS 启动失败。
+
+- 仅在收到 disconnect 或 shutdown 成功应答后，对自建子进程的原句柄最多等待 40 秒。进程正常退出立即返回，超时或异常退出返回不可重试的 `WORKER_UNAVAILABLE`，保留 PID、应答标志、等待上限、实际等待和系统等待结果。禁止强杀、重发或将 DLL 卸载等同于进程退出。shutdown 的 IPC 请求限时仍为两秒。
+- 连续调试尽量复用当前已授权连接。目标已断开、Worker 空闲时，重复配置同一探针、DLL 和完整型号，或只调整接口、速度和 profile，可继续复用该进程。有效探针、DLL 或型号变更时仍退出。活动连接和 HSS 的配置限制不变。需要刷新设备适配文件时显式断开，只有新 Worker 会加载新规则。
+- 单独运行 `historical_exit_delay_after_ack_succeeds` 模拟 31.124 秒慢退出。选定 Worker 和 DLL 后，`real_worker_reuses_idle_process_without_target` 验证保持 PID 及换芯片退出，`real_worker_disconnect_handoff_without_target` 验证显式断开和交接。三项均需单独指定测试名并加 `-- --ignored --nocapture`，均不打开探针。
+
+2026-12-12 本机 1.3.0 工作树、6.98a DLL 无探针对照中，连续 20 次空闲配置更新保持同一 PID，切换型号后退出。5 组共 100 轮真实 Worker 交接通过，其中 50 轮单独计时，最长一次应答后等待 31.020 秒并确认正常退出。模拟慢退出耗时 31.137 秒。该结果验证等待策略，第三方退出延迟仍然存在。
 
 ## 错误码与证据边界
 
@@ -47,6 +55,31 @@
 - **原始地址 HSS**。6.98a 按 Z20K146M 名称离线查询只返回与 JLinkDevices.xml WorkRAM 相同的 16 KiB，和是否运行中附加无关。SMO SDK 的 `Z20K146M.h` 中 SRAMU 及 `Z20K146M_sram.icf` 确认范围为 `0x20000000..=0x2001FFFF`。仅该型号且仅此单一 16 KiB 表形态在原始地址 HSS 读取时使用 SRAMU 边界，仍须通过 profile 和完整范围校验。不可推广到其他器件、普通写入或烧录。
 
 主机回归使用 `JLINK_TEST_IMAGES` 指向包含 IMG-S1 和 IMG-O1-580 的归档目录，运行 `cargo test -p jlink-mcp --lib iar_bench_ -- --ignored`。设置 `JLINK_MCP_T_P2_PRG_DLL` 为已核验的 6.98a 路径、`JLINK_MCP_T_P2_PRG_DEVICE` 为 Z20K146M 后，运行 `cargo test -p jlink-worker --lib frozen_dll_reports_non_empty_device_flash_regions -- --ignored`，只查设备库。以上均不验证探针实际采样。实机另需授权，在禁止输出时对照符号和原始地址的静态录波，核对活动查询、终态及文件可读性。
+
+## 1.3.0 多 MCU 适配
+
+[内置规则](../crates/jlink-worker/src/gateway/devices.toml)仅保存 Z20K146M 的既有例外。新增设备按[设备适配配置](../INSTALL.md#设备适配配置)逐型号核实。连接和 RAM 两项独立，禁止从相近型号或 ELF 地址自动生成权限。新 Worker 加载规则，活动会话不热切换。
+
+- 检查 `gateway::adapters` 测试，覆盖无配置、重名、错误字段、分区不匹配、跨界和 Flash 重叠。未配置的型号保持原策略。
+- `z20k146m_program_handoff` 使用 6.98a 设备库和模拟探针覆盖内置 Z20K146M、测试配置 S32K144 和 STM32F103C8。核对 M4/M3 选择、错误内核在选择探针前拒绝、暂停后切回原型号及身份变化时失败。测试配置并未在用户目录或其他工程启用。
+- 新型号获实机授权后，先在硬件禁止输出时验证运行计数、RAM 代码和配置保持，再核对符号与原始地址静态采样、分区边界及断开。需要验证烧录时单独取得暂停、重连和烧录授权。数据库匹配和模拟测试不能代替芯片实测。
+
+## 工程适配复用
+
+- 首次识别先读 `config_get`。旧 XCL 的 Default、J-Link 的 ARM7 和通用内核只作线索。IAR 多配置给出不同具体型号时，连接前必须解决冲突。显式选型保留来源差异，若出现 `configured_device_mismatch` 或 `metadata_unreadable` 则核对当前构建。回归用例 `processor_hints_never_mask_a_concrete_device_or_become_the_target` 和 `ambiguous_discovery_blocks_live_access_until_a_concrete_selection`。
+- 用[连接前离线检查](../INSTALL.md#连接前离线检查)分别核对原表和实际生效的 RAM 表。适配只用于原始地址 HSS。地址拒绝时检查 `hss_ram_policy`、`hss_ram_banks` 及完整请求范围，再独立检查 profile。保留原表、空洞和 Flash 边界，已有规则不一致时禁止自动覆盖或自动重试。
+- 2026-12-12 主机回归使用 11 个本机 IAR 工程和固定 6.98a 设备库。8 个直接识别，SPD1179、Z20K118N 结合当前构建补判，10 个在隔离目录通过保存、离线计划和跨进程复用。SPD1179、Z20K144MS、YTM32B1MD14 三个样例验证工程 RAM 建议生成和重新加载，未添加全局规则。IM942 与 IM942KALBLT 保留冲突，当前设备库两者均未找到。以上未连接实物，不能证明芯片可访问性或厂商包支持。
+- [工程适配配置](../INSTALL.md#工程适配配置)只保留设备参数。模型根据当前构建实际使用的 ICF、LD 或 scatter 文件以及 SDK 和设备脚本分析特殊行为。外来配置须核对，尤其注意新增 RAM 和运行中附加。普通编译不重新适配，禁止把 EWP、ICF、MAP、SDK 或脚本摘要重新设为连接门槛。
+- `gateway::adapters::project` 测试验证不同构建复用、缺省策略、错误型号、冲突配置、内存边界和禁止热切换。模拟连接测试覆盖内置 Z20K146M、用户级 S32K144 和工程级 STM32F103C8，后两者只在测试中启用。
+- 工程规则只随新 Worker 加载。DLL、固件身份校验、原始地址白名单和烧录保护独立保留。既有适配配置不代表现场授权。
+
+## IAR ELF 文件表未按 4 字节对齐
+
+IAR 8.32.3 和 9.60.2 的部分 ARM `.out` 文件在重新链接后仍有程序头表和节头表偏移不能被 4 整除。Z20K118N、YTM32B1MD14、YTM32B1HA01 样本在离线符号查询和 HSS 规划阶段均可触发 `Invalid ELF program header size or alignment`。只调整两张表的位置还可能遇到 `Invalid ELF symbol table data`。
+
+工作区的 `object` 依赖保留 `unaligned` 特性，让主机读取非对齐的文件结构。不得对原文件补齐、向下取整偏移或放宽目标内存访问规则。相同报错也可能来自损坏的文件，仍须检查表项大小和数据边界。
+
+回归运行 `cargo test --locked -p jlink-domain --lib iar_elf`，覆盖程序头表偏移模 4 的四种结果，核对 PT_LOAD 的地址与内容，拒绝错误表项大小、截断表和越界加载段。使用真实 IAR 产物时，另用默认构建的 MCP 离线执行 `inspect.symbols` 和 `hss.plan`，对照独立工具的地址与 DWARF 类型长度。无需连接探针。
 
 ## 验证入口
 

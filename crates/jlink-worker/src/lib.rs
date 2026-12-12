@@ -10,4 +10,5 @@ mod program;
 mod runtime;
 mod session;
 
+pub use gateway::device_report;
 pub use runtime::{WorkerOptions, run_worker};

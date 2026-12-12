@@ -20,7 +20,7 @@ use jlink_domain::{
     HssRunSnapshot, HssRunState, HssSelectorPlan, HssStartPlan, HssThresholdRule, JlinkError,
     MemoryRange, ProfileConflict, ProfileConflictSeverity, ProfileSource, ProfileSourceKind,
     ProgramAfter, ProgramRequest, TargetConnectionSpec, TargetInterface, ValidationAfter,
-    VariableSelector, WriteVerify, canonical_device_name,
+    VariableSelector, WorkerStatus, WriteVerify, canonical_device_name, probe_identity_hash,
 };
 use serde_json::{Map, Value, json};
 
@@ -31,7 +31,7 @@ use crate::{
         ResolvedConfig, SymbolsConfig, TargetConfig, apply_session_patch, config_set,
         inspect_config, resolve_config_with_session, validate_dll_identity,
     },
-    discovery::{ProjectDiscovery, discover_project},
+    discovery::{DiscoveryDiagnostic, ProjectDiscovery, discover_project},
     mcp::{ToolCall, ToolDispatcher},
     symbols::{SymbolCache, SymbolIndex},
     worker_client::{WorkerAttachment, WorkerLaunchSpec, attach_or_spawn},
@@ -294,8 +294,8 @@ impl Runtime {
     fn connect(&mut self) -> Result<ToolCall, JlinkError> {
         let resolved = self.resolve()?;
         validate_dll_identity(&resolved.jlink)?;
-        self.ensure_attachment(&resolved)?;
         let target = target_spec(&resolved)?;
+        self.ensure_attachment(&resolved)?;
         let result = self
             .attachment
             .as_ref()
@@ -355,7 +355,6 @@ impl Runtime {
     fn validate(&mut self, arguments: &Value) -> Result<ToolCall, JlinkError> {
         let resolved = self.resolve()?;
         validate_dll_identity(&resolved.jlink)?;
-        self.ensure_attachment(&resolved)?;
         let target = target_spec(&resolved)?;
         let after = arguments
             .get("after")
@@ -369,6 +368,7 @@ impl Runtime {
                 )),
             })
             .transpose()?;
+        self.ensure_attachment(&resolved)?;
         let result = self
             .attachment
             .as_ref()
@@ -406,9 +406,37 @@ impl Runtime {
     }
 
     fn config_get(&self) -> Result<ToolCall, JlinkError> {
-        let discovery = self.discover();
+        let mut discovery = self.discover();
         let mut inspection =
             inspect_config(&self.session_config, &self.config_paths, &discovery.config)?;
+        // Keep explicit selection effective even before the DLL fields are set.
+        let explicit = matches!(
+            inspection.sources.get("target.device"),
+            Some(ConfigSource::Session | ConfigSource::Project)
+        );
+        downgrade_explicit_device_conflicts(&mut discovery.conflicts, explicit);
+        if explicit
+            && let Some(selected) = inspection
+                .effective
+                .get("target.device")
+                .and_then(Value::as_str)
+            && let Some(found) = discovery
+                .config
+                .target
+                .as_ref()
+                .and_then(|t| t.device.as_deref())
+            && canonical_device_name(selected) != canonical_device_name(found)
+            && !discovery.conflicts.iter().any(|c| {
+                c.field == "target.device"
+                    && canonical_device_name(&c.rejected) == canonical_device_name(selected)
+            })
+        {
+            discovery.diagnostics.push(DiscoveryDiagnostic {
+                code: "configured_device_mismatch".to_owned(),
+                source: "target.device".to_owned(),
+                detail: format!("已配置的 {selected} 与工程发现的 {found} 不一致，请核对当前构建"),
+            });
+        }
         if let Some(resolved) = inspection.resolved.as_mut() {
             apply_discovery_profile(resolved, &discovery);
         }
@@ -456,13 +484,52 @@ impl Runtime {
                 .and_then(Value::as_object)
                 .expect("MCP Schema guarantees config_set.values"),
         )?;
-        let state = self.config_set_state()?;
+        let status = self
+            .attachment
+            .as_ref()
+            .map(|a| a.client.status())
+            .transpose()?;
+        if let (Some(attached), Some(live)) = (&self.attachment, &status)
+            && (live.parent_pid != std::process::id()
+                || live.worker_pid != attached.status.worker_pid)
+        {
+            return Err(JlinkError::new(
+                ErrorCode::OperationConflict,
+                "Worker 所有权已变化，不能修改配置或断开其他进程的会话",
+                false,
+            ));
+        }
+        let state = status
+            .as_ref()
+            .map_or_else(ConfigSetState::default, |s| ConfigSetState {
+                connected: s.connection_state == ConnectionState::Connected,
+                capture_active: s.hss_active,
+            });
+        let connection_update = status.is_some() && crate::config::connection_patch(&patch);
+        let previous = status
+            .as_ref()
+            .filter(|s| {
+                connection_update
+                    && s.connection_state == ConnectionState::Disconnected
+                    && s.dll_loaded
+                    && !s.hss_active
+            })
+            .and_then(|s| {
+                self.resolve()
+                    .ok()
+                    .filter(|config| worker_matches(s, config))
+            });
         if scope == ConfigScope::Session {
             apply_session_patch(&mut self.session_config, &patch, state)?;
         } else {
             config_set(&self.config_paths, scope, &patch, state)?;
         }
-        if crate::config::connection_patch(&patch) {
+        if connection_update
+            && !previous.as_ref().is_some_and(|before| {
+                self.resolve()
+                    .is_ok_and(|after| same_worker_config(before, &after))
+            })
+        {
             WorkerAttachment::disconnect(&mut self.attachment)?;
         }
         Ok(ToolCall::success(json!({})))
@@ -550,7 +617,6 @@ impl Runtime {
     fn call_program(&mut self, arguments: &Value) -> Result<ToolCall, JlinkError> {
         let resolved = self.resolve()?;
         validate_dll_identity(&resolved.jlink)?;
-        self.ensure_attachment(&resolved)?;
         let target = target_spec(&resolved)?;
         let action = arguments
             .get("action")
@@ -622,6 +688,7 @@ impl Runtime {
             },
             _ => unreachable!("program action was validated against the closed catalog"),
         };
+        self.ensure_attachment(&resolved)?;
         let result = self
             .attachment
             .as_ref()
@@ -675,8 +742,8 @@ impl Runtime {
         let plan = self.prepare_hss_start(arguments)?;
         let resolved = self.resolve()?;
         validate_dll_identity(&resolved.jlink)?;
-        self.ensure_attachment(&resolved)?;
         let target = target_spec(&resolved)?;
+        self.ensure_attachment(&resolved)?;
         let client = self
             .attachment
             .as_ref()
@@ -1406,8 +1473,8 @@ impl Runtime {
     fn execute_debug(&mut self, request: &DebugRequest) -> Result<DebugResult, JlinkError> {
         let resolved = self.resolve()?;
         validate_dll_identity(&resolved.jlink)?;
-        self.ensure_attachment(&resolved)?;
         let target = target_spec(&resolved)?;
+        self.ensure_attachment(&resolved)?;
         let result = self
             .attachment
             .as_ref()
@@ -1426,8 +1493,8 @@ impl Runtime {
     fn execute_control(&mut self, request: ControlRequest) -> Result<(), JlinkError> {
         let resolved = self.resolve()?;
         validate_dll_identity(&resolved.jlink)?;
-        self.ensure_attachment(&resolved)?;
         let target = target_spec(&resolved)?;
+        self.ensure_attachment(&resolved)?;
         let result = self
             .attachment
             .as_ref()
@@ -1444,8 +1511,15 @@ impl Runtime {
     }
 
     fn ensure_attachment(&mut self, resolved: &ResolvedConfig) -> Result<(), JlinkError> {
-        if self.attachment.is_some() {
-            return Ok(());
+        if let Some(attachment) = &self.attachment {
+            if worker_matches(&attachment.status, resolved) {
+                return Ok(());
+            }
+            return Err(JlinkError::new(
+                ErrorCode::OperationConflict,
+                "活动 Worker 的探针或 DLL 与当前配置不同，请先断开旧会话",
+                false,
+            ));
         }
         let probe = resolved.probe.serial.as_ref().ok_or_else(|| {
             JlinkError::new(
@@ -1465,17 +1539,38 @@ impl Runtime {
         self.attachment = Some(attach_or_spawn(&launch)?);
         Ok(())
     }
+}
 
-    fn config_set_state(&self) -> Result<ConfigSetState, JlinkError> {
-        let Some(attachment) = &self.attachment else {
-            return Ok(ConfigSetState::default());
-        };
-        let status = attachment.client.status()?;
-        Ok(ConfigSetState {
-            connected: status.connection_state == ConnectionState::Connected,
-            capture_active: status.hss_active,
-        })
-    }
+fn worker_matches(status: &WorkerStatus, config: &ResolvedConfig) -> bool {
+    config.probe.serial.as_ref().is_some_and(|serial| {
+        probe_identity_hash(&serial.value.to_string())
+            .is_ok_and(|hash| hash == status.probe_identity_hash)
+    }) && status
+        .dll_sha256
+        .eq_ignore_ascii_case(&config.jlink.sha256.value)
+}
+
+// Interface, clock and profile are passed with each request. The DLL and
+// probe lease belong to the process, and a chip change needs fresh adapters.
+fn same_worker_config(before: &ResolvedConfig, after: &ResolvedConfig) -> bool {
+    before
+        .probe
+        .serial
+        .as_ref()
+        .zip(after.probe.serial.as_ref())
+        .is_some_and(|(a, b)| a.value == b.value)
+        && before
+            .target
+            .device
+            .value
+            .eq_ignore_ascii_case(&after.target.device.value)
+        && before.jlink.dll_path.value == after.jlink.dll_path.value
+        && before.jlink.version.value == after.jlink.version.value
+        && before
+            .jlink
+            .sha256
+            .value
+            .eq_ignore_ascii_case(&after.jlink.sha256.value)
 }
 
 fn project_capture_root(project_config: &Path) -> PathBuf {
@@ -2020,6 +2115,15 @@ impl Drop for Runtime {
 }
 
 fn target_spec(config: &ResolvedConfig) -> Result<TargetConnectionSpec, JlinkError> {
+    if config.has_device_conflict() {
+        return Err(JlinkError::new(
+            ErrorCode::ConfigInvalid,
+            "具体芯片型号存在冲突，请核对当前构建并明确配置 target.device",
+            false,
+        )
+        .with_detail("field", json!("target.device"))
+        .with_detail("conflicts", json!(config.profile.conflicts)));
+    }
     TargetConnectionSpec::new(
         config.target.device.value.clone(),
         config.target.interface.value,
@@ -2505,6 +2609,162 @@ fn config_value_error(name: &str) -> JlinkError {
         format!("配置字段 {name} 的值无效"),
         false,
     )
+}
+
+#[cfg(test)]
+mod worker_reuse_tests {
+    use super::*;
+
+    fn fixture(root: &Path, exe: PathBuf, dll: &Path, sha: &str) -> Runtime {
+        let paths = ConfigPaths::new(root.join("jlink-mcp.toml"), root.join("user.toml"));
+        std::fs::write(&paths.project, format!(
+            "[target]\ndevice='FixtureDevice'\ninterface='swd'\nspeed_khz=1000\n[jlink]\ndll_path='{}'\nversion='6.98a'\nsha256='{sha}'\n",
+            dll.display()
+        )).unwrap();
+        let serial = 1_000_000_000 + std::process::id();
+        std::fs::write(&paths.user, format!("[probe]\nserial={serial}\n")).unwrap();
+        Runtime::new(paths, exe, root.join("leases"))
+    }
+
+    #[test]
+    fn ambiguous_discovery_blocks_live_access_until_a_concrete_selection() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let mut runtime = fixture(
+            path,
+            path.join("absent.exe"),
+            &path.join("absent.dll"),
+            &"ab".repeat(32),
+        );
+        let file = &runtime.config_paths.project;
+        let text = std::fs::read_to_string(file).unwrap();
+        std::fs::write(file, text.replace("device='FixtureDevice'", "")).unwrap();
+        std::fs::write(path.join("app.xcl"), "--device=IM942").unwrap();
+        std::fs::write(path.join("old.jlink"), "Device=\"IM942KALBLT\"").unwrap();
+        let inspect = |runtime: &Runtime| {
+            let ToolCall::Success {
+                structured_content, ..
+            } = runtime.config_get().unwrap()
+            else {
+                panic!("config_get should expose the conflict");
+            };
+            structured_content
+        };
+        let before = inspect(&runtime);
+        assert_eq!(before["conflicts"][0]["severity"], "blocking");
+        assert_eq!(before["readiness"]["connect"]["static_ready"], false);
+        let config = runtime.resolve().unwrap();
+        assert_eq!(
+            target_spec(&config).unwrap_err().code,
+            ErrorCode::ConfigInvalid
+        );
+        let select = |device: &str| json!({"scope":"session","values":{"target.device":device}});
+        for generic in ["ARM7", "Default", "Cortex-M4"] {
+            assert!(runtime.config_set(&select(generic)).is_err());
+        }
+        runtime.config_set(&select("IM942")).unwrap();
+        let after = inspect(&runtime);
+        assert_eq!(after["conflicts"][0]["severity"], "trace");
+        assert_eq!(after["readiness"]["connect"]["static_ready"], true);
+        assert_eq!(
+            target_spec(&runtime.resolve().unwrap()).unwrap().device(),
+            "IM942"
+        );
+        std::fs::write(path.join("app.xcl"), "--device=IM942KALBLT").unwrap();
+        let changed = inspect(&runtime);
+        assert_eq!(changed["effective"]["target.device"], "IM942");
+        assert!(
+            changed["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "configured_device_mismatch")
+        );
+        assert!(runtime.attachment.is_none());
+    }
+
+    #[test]
+    fn reuse_depends_on_effective_device_probe_and_dll() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = fixture(
+            root.path(),
+            root.path().join("absent.exe"),
+            &root.path().join("absent.dll"),
+            &"ab".repeat(32),
+        );
+        let current = runtime.resolve().unwrap();
+        let mut next = current.clone();
+        next.target.speed_khz.value = 2000;
+        next.target.interface.value = TargetInterface::Jtag;
+        next.jlink.sha256.value.make_ascii_uppercase();
+        assert!(same_worker_config(&current, &next));
+        next.target.device.value.push('C');
+        assert!(!same_worker_config(&current, &next));
+        next = current.clone();
+        next.probe.serial.as_mut().unwrap().value += 1;
+        assert!(!same_worker_config(&current, &next));
+        next.probe.serial = None;
+        assert!(!same_worker_config(&current, &next));
+        next = current.clone();
+        next.jlink.dll_path.value = root.path().join("other.dll");
+        assert!(!same_worker_config(&current, &next));
+        next = current.clone();
+        next.jlink.version.value.push('b');
+        assert!(!same_worker_config(&current, &next));
+        next = current.clone();
+        next.jlink.sha256.value = "cd".repeat(32);
+        assert!(!same_worker_config(&current, &next));
+    }
+
+    #[test]
+    #[ignore = "requires a built worker and selected DLL; never opens a probe"]
+    fn real_worker_reuses_idle_process_without_target() {
+        let root = tempfile::tempdir().unwrap();
+        let dll = PathBuf::from(std::env::var_os("JLINK_MCP_T_P3_ABI_DLL").unwrap());
+        let sha = std::env::var("JLINK_TEST_DLL_SHA256").unwrap();
+        let mut runtime = fixture(
+            root.path(),
+            std::env::var_os("JLINK_TEST_WORKER").unwrap().into(),
+            &dll,
+            &sha,
+        );
+        let resolved = runtime.resolve().unwrap();
+        validate_dll_identity(&resolved.jlink).unwrap();
+        runtime.ensure_attachment(&resolved).unwrap();
+        let pid = runtime.attachment.as_ref().unwrap().status.worker_pid;
+        for round in 0..20 {
+            let speed = if round % 2 == 0 { 2000 } else { 1000 };
+            runtime
+                .config_set(&json!({"scope":"session", "values":{
+                    "target.device":"FixtureDevice", "target.speed_khz":speed,
+                    "jlink.dll_sha256":sha
+                }}))
+                .unwrap();
+            let updated = runtime.resolve().unwrap();
+            assert_eq!(updated.target.speed_khz.value, speed);
+            runtime.ensure_attachment(&updated).unwrap();
+            let status = runtime
+                .attachment
+                .as_ref()
+                .unwrap()
+                .client
+                .status()
+                .unwrap();
+            assert_eq!(status.worker_pid, pid);
+            assert_eq!(status.connection_state, ConnectionState::Disconnected);
+            assert_eq!(status.validation_runs, 0);
+        }
+        eprintln!("20 idle configuration updates retained worker PID {pid}");
+        runtime
+            .config_set(&json!({"scope":"session", "values":{"target.device":"OtherDevice"}}))
+            .unwrap();
+        assert!(runtime.attachment.is_none());
+        let next = runtime.resolve().unwrap();
+        runtime.ensure_attachment(&next).unwrap();
+        assert!(runtime.attachment.as_ref().unwrap().spawned);
+        runtime.disconnect().unwrap();
+        assert!(runtime.attachment.is_none());
+    }
 }
 
 #[cfg(test)]

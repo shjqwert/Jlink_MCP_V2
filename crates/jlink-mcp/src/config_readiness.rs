@@ -26,6 +26,13 @@ impl ConfigInspection {
             "probe.serial",
             self.effective.contains_key("probe.serial"),
         );
+        if self
+            .resolved
+            .as_ref()
+            .is_some_and(super::ResolvedConfig::has_device_conflict)
+        {
+            live.push("target.device".to_owned());
+        }
         let profile = self.resolved.as_ref().map(|resolved| &resolved.profile);
         let mut flash = live.clone();
         require(
@@ -161,6 +168,15 @@ impl ConfigInspection {
 
         // Retain legacy keys, but do not call Flash statically ready without RAM.
         // Precise callers should use the action-specific readiness map.
+        for (key, action) in [
+            ("connect", "connect"),
+            ("validate", "validate"),
+            ("raw_debug", "inspect.memory"),
+            ("symbol_debug", "inspect.variable"),
+        ] {
+            self.operations
+                .insert(key.to_owned(), readiness[action].static_ready);
+        }
         self.operations.insert(
             "program".to_owned(),
             readiness["program.flash"].static_ready,

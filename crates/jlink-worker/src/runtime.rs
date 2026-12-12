@@ -13,8 +13,8 @@ use std::{
 
 use jlink_domain::{
     DebugRequest, ErrorCode, HssWriteKind, IpcRequest, IpcResponse, JlinkError, MemoryRange,
-    MemoryRegionKind, ProtocolVersion, SessionCommand, probe_identity_hash, read_ipc_frame,
-    worker_endpoint_name, write_ipc_frame,
+    ProtocolVersion, SessionCommand, probe_identity_hash, read_ipc_frame, worker_endpoint_name,
+    write_ipc_frame,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -579,21 +579,7 @@ impl WorkerRuntime {
                             })
                             .collect::<Result<Vec<_>, JlinkError>>()?;
                         if !raw_ranges.is_empty() {
-                            let memory_map = gateway.hss_read_memory_map(target.device())?;
-                            for range in raw_ranges {
-                                if memory_map.classify(range)? != MemoryRegionKind::Ram {
-                                    return Err(JlinkError::new(
-                                        ErrorCode::AddressOutOfRange,
-                                        "raw-address HSS 范围不在 J-Link 设备数据库 RAM 内",
-                                        false,
-                                    )
-                                    .with_detail(
-                                        "address",
-                                        json!(format!("0x{:X}", range.address())),
-                                    )
-                                    .with_detail("length", json!(range.length())));
-                                }
-                            }
+                            gateway.check_hss_read_ranges(target.device(), &raw_ranges)?;
                         }
                         let capabilities = gateway.hss_capabilities()?;
                         capabilities.validate_start(&plan)
@@ -893,18 +879,8 @@ pub fn run_worker(options: &WorkerOptions) -> Result<(), JlinkError> {
     if let Err(error) = install_hss_viewer(&options.capture_root) {
         eprintln!("无法放置离线 HSS Viewer：{error}");
     }
-    let actual_dll_sha256 = sha256_file(&options.dll_path)?;
-    if actual_dll_sha256 != options.dll_sha256 {
-        return Err(JlinkError::new(
-            ErrorCode::ConfigInvalid,
-            "Worker 重新计算的 J-Link DLL SHA-256 与启动参数不一致",
-            false,
-        )
-        .with_detail("dll_path", json!(options.dll_path.display().to_string()))
-        .with_detail("expected_sha256", json!(options.dll_sha256))
-        .with_detail("actual_sha256", json!(actual_dll_sha256)));
-    }
-    let gateway = DllGateway::load(&options.dll_path)?;
+    let mut gateway = load_checked_dll(&options.dll_path, &options.dll_sha256)?;
+    gateway.bind_project(&options.capture_root);
     let mut runtime = WorkerRuntime {
         probe_identity: options.probe_identity.clone(),
         parent_pid: options.parent_pid,
@@ -976,6 +952,21 @@ pub fn run_worker(options: &WorkerOptions) -> Result<(), JlinkError> {
             false,
         )),
     }
+}
+
+pub(crate) fn load_checked_dll(path: &Path, expected: &str) -> Result<DllGateway, JlinkError> {
+    let actual = sha256_file(path)?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(JlinkError::new(
+            ErrorCode::ConfigInvalid,
+            "Worker 重新计算的 J-Link DLL SHA-256 与启动参数不一致",
+            false,
+        )
+        .with_detail("dll_path", json!(path))
+        .with_detail("expected_sha256", json!(expected))
+        .with_detail("actual_sha256", json!(actual)));
+    }
+    DllGateway::load(path)
 }
 
 fn sha256_file(path: &std::path::Path) -> Result<String, JlinkError> {

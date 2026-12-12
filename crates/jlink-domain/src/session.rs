@@ -51,20 +51,7 @@ impl TargetConnectionSpec {
     ///
     /// Returns [`ErrorCode::ConfigInvalid`] when any frozen input is invalid.
     pub fn validate(&self) -> Result<(), JlinkError> {
-        let normalized = self.device.trim().to_ascii_lowercase();
-        let compact: String = normalized
-            .chars()
-            .filter(char::is_ascii_alphanumeric)
-            .collect();
-        if normalized.is_empty()
-            || compact == "arm"
-            || compact.starts_with("cortexm")
-            || compact.starts_with("armcortexm")
-            || compact == "generic"
-            || normalized.contains("generic cortex")
-        {
-            return Err(config_error("target.device 必须是具体器件型号"));
-        }
+        Self::validate_device(&self.device)?;
         if self.speed_khz == 0 {
             return Err(config_error("target.speed_khz 必须大于零"));
         }
@@ -72,6 +59,30 @@ impl TargetConnectionSpec {
             && (digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
         {
             return Err(config_error("ELF SHA-256 必须是 64 位十六进制摘要"));
+        }
+        Ok(())
+    }
+
+    /// Checks that a connection or adapter names a concrete target.
+    ///
+    /// # Errors
+    /// Returns a configuration error for an empty or generic processor name.
+    pub fn validate_device(device: &str) -> Result<(), JlinkError> {
+        let normalized = device.trim().to_ascii_lowercase();
+        let compact: String = normalized
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect();
+        if !compact.chars().any(|ch| ch.is_ascii_alphabetic())
+            || matches!(
+                compact.as_str(),
+                "arm" | "arm7" | "arm9" | "arm11" | "default" | "none" | "unknown" | "generic"
+            )
+            || compact.starts_with("cortexm")
+            || compact.starts_with("armcortexm")
+            || normalized.contains("generic cortex")
+        {
+            return Err(config_error("target.device 必须是具体器件型号"));
         }
         Ok(())
     }
