@@ -152,7 +152,13 @@ follow-up inspect call. Inspect is current state; HSS query is historical data.
 4. During active HSS, only target status, HSS status/query, and serialized variable
    or RAM/MMIO writes are allowed. Programming, erase, ordinary reads, register
    access, control, and disconnect conflict; never queue them or use disconnect
-   to cancel capture.
+   to cancel capture. Use HSS status for live progress. Query immutable historical
+   captures during that window, or wait for terminal status before querying the
+   current capture. OPERATION_CONFLICT on a busy capture file does not indicate
+   a failed acquisition. Check status and never replay start or a target write.
+5. For an IAR enum with a matching fixed-width integer base, inspect and HSS
+   return the numeric value. Enum writes are unsupported. Prefer a named path
+   over raw RAM and never guess the address or storage width.
 
 ## Side effects and recovery
 

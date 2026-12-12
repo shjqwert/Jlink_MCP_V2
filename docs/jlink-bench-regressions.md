@@ -40,6 +40,14 @@
 - 三次 `HSS_Start = -2` 出现在同一 worker 内，随后出现零样本。当时无对应 PnP 移除记录。对齐原生调用边界、PID、时间、返回值和 Windows 事件，不靠盲目延时、清错或重试掩盖异常。
 - Flash 不匹配时只做有限诊断复读，不覆盖首次失败。IAR 枚举的 `TYPE_UNSUPPORTED` 和原始地址超出设备 RAM 表是独立限制。禁止靠猜测枚举宽度、放宽全部 RAM 边界或改用通用内核配置绕过。
 
+## 1.2.5 后续回归（2026-12-12）
+
+- **活动文件查询**。300 秒采集中读取当前 `.partial` 返回 Windows 共享冲突 32，最终仍有 3001 条记录。快照读者只允许共享读，写入句柄仍持有写权限。不要对增长中的文件直接执行孤立前缀恢复，否则可能误报 `aborted`。按 key 查找时只共享读取已刷盘的固定头，快照仍保持不可变。文件占用返回 `OPERATION_CONFLICT`，不推断目标执行结果。活动期间用 status 看进度，query 可读其他已发布录波。当前录波等终态再查，不重放 start、写入或控制。按 ID 和 key 都要覆盖占用、发布及孤立前缀恢复。
+- **IAR 枚举**。旧索引跳过 `DW_TAG_enumeration_type`。仅当明确引用的有符号或无符号整数与枚举等宽时允许数值读取和 HSS。禁止根据枚举常量猜宽度，禁止复用读取计划写枚举或包含枚举的结构体。IMG-S1 的 `gstHfpMotor.enPhase` 位于 `0x200060E8`，宽 1 字节。IMG-O1-580 的 `gastHfpPredriverFault[1]` 为 24 字节，其中 `enReadResult` 为 1 字节。这些地址和宽度只适用于当次 ELF。
+- **原始地址 HSS**。6.98a 按 Z20K146M 名称离线查询只返回与 JLinkDevices.xml WorkRAM 相同的 16 KiB，和是否运行中附加无关。SMO SDK 的 `Z20K146M.h` 中 SRAMU 及 `Z20K146M_sram.icf` 确认范围为 `0x20000000..=0x2001FFFF`。仅该型号且仅此单一 16 KiB 表形态在原始地址 HSS 读取时使用 SRAMU 边界，仍须通过 profile 和完整范围校验。不可推广到其他器件、普通写入或烧录。
+
+主机回归使用 `JLINK_TEST_IMAGES` 指向包含 IMG-S1 和 IMG-O1-580 的归档目录，运行 `cargo test -p jlink-mcp --lib iar_bench_ -- --ignored`。设置 `JLINK_MCP_T_P2_PRG_DLL` 为已核验的 6.98a 路径、`JLINK_MCP_T_P2_PRG_DEVICE` 为 Z20K146M 后，运行 `cargo test -p jlink-worker --lib frozen_dll_reports_non_empty_device_flash_regions -- --ignored`，只查设备库。以上均不验证探针实际采样。实机另需授权，在禁止输出时对照符号和原始地址的静态录波，核对活动查询、终态及文件可读性。
+
 ## 验证入口
 
 已有构建授权时先运行受影响测试，如 `cargo test -p jlink-worker -p jlink-mcp --lib`。重点检查 `z20k146m_uses_core_only_for_running_attach`、`disconnect_waits_for_exit_and_keeps_only_rejected_sessions`、HSS 终态和禁止重放测试。需要匹配的 6.98a DLL 时，设置 `JLINK_MCP_T_P3_ABI_DLL` 后单独运行以下测试。它读取设备数据库，探针与目标调用使用替身。

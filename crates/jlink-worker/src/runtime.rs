@@ -579,7 +579,7 @@ impl WorkerRuntime {
                             })
                             .collect::<Result<Vec<_>, JlinkError>>()?;
                         if !raw_ranges.is_empty() {
-                            let memory_map = gateway.device_memory_map(target.device())?;
+                            let memory_map = gateway.hss_read_memory_map(target.device())?;
                             for range in raw_ranges {
                                 if memory_map.classify(range)? != MemoryRegionKind::Ram {
                                     return Err(JlinkError::new(

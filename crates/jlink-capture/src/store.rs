@@ -529,8 +529,15 @@ impl CaptureStore {
             {
                 continue;
             }
-            let header =
-                open_capture_file(&path).and_then(|(mut file, _)| read_capture_header(&mut file));
+            // The header is flushed once before Start and never rewritten. Share
+            // with the writer only for identity lookup, never for a prefix scan.
+            let header = if path.extension() == Some(OsStr::new("partial")) {
+                File::open(&path)
+                    .map_err(|error| capture_open_error(&path, &error))
+                    .and_then(|mut file| read_capture_header(&mut file))
+            } else {
+                open_capture_file(&path).and_then(|(mut file, _)| read_capture_header(&mut file))
+            };
             match header {
                 Ok(header) if header.capture_key == capture_key => {
                     let snapshot = self
@@ -931,12 +938,26 @@ fn partial_manifest(scan: &CaptureScan) -> Result<CaptureManifest, JlinkError> {
     })
 }
 
+fn capture_open_error(path: &Path, error: &std::io::Error) -> JlinkError {
+    if error.raw_os_error()
+        == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION.cast_signed())
+    {
+        return JlinkError::new(
+            ErrorCode::OperationConflict,
+            "录波文件正被占用，无法读取不可变快照；请先查询 HSS status，终态后再 query",
+            false,
+        )
+        .with_detail("os_error", json!(error.raw_os_error()));
+    }
+    storage_error(format!("无法打开 {}：{error}", path.display()))
+}
+
 fn open_capture_file(path: &Path) -> Result<(File, u64), JlinkError> {
     let file = OpenOptions::new()
         .read(true)
         .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
         .open(path)
-        .map_err(|error| storage_error(format!("无法打开 {}：{error}", path.display())))?;
+        .map_err(|error| capture_open_error(path, &error))?;
     let file_len = file
         .metadata()
         .map_err(|error| storage_error(format!("无法读取 capture 元数据：{error}")))?
@@ -1532,12 +1553,26 @@ mod tests {
             .expect("checksummed block");
         writer.checkpoint().expect("durable block boundary");
         assert!(partial.exists());
+        for result in [
+            store.find_snapshot("cap-store"),
+            store.find_snapshot_by_key("store-fixture"),
+        ] {
+            let error = result.expect_err("live writer is not an aborted capture");
+            assert_eq!(error.code, jlink_domain::ErrorCode::OperationConflict);
+        }
         let snapshot = writer
             .finish(&completed_snapshot("cap-store"))
             .expect("atomic publish");
         assert!(!partial.exists());
         assert_eq!(snapshot.path(), partial.with_extension("capture"));
         assert_eq!(snapshot.capture_key(), "store-fixture");
+        assert_eq!(
+            store
+                .find_snapshot_by_key("store-fixture")
+                .unwrap()
+                .as_ref(),
+            Some(&snapshot)
+        );
         assert_eq!(snapshot.payload_bytes(), 8);
         assert_eq!(snapshot.raw_sha256().len(), 64);
         assert_eq!(

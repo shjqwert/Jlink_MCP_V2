@@ -1222,7 +1222,7 @@ impl Runtime {
     }
 
     fn inspect_variable(&mut self, arguments: &Value) -> Result<ToolCall, JlinkError> {
-        let (plan, firmware) = self.variable_plan(arguments)?;
+        let (plan, firmware) = self.variable_plan(arguments, false)?;
         let mut identity = match firmware.identity_block() {
             Some(block) => json!({
                 "strength": "strong",
@@ -1304,7 +1304,7 @@ impl Runtime {
     }
 
     fn write_variable(&mut self, arguments: &Value) -> Result<ToolCall, JlinkError> {
-        let (plan, firmware) = self.variable_plan(arguments)?;
+        let (plan, firmware) = self.variable_plan(arguments, true)?;
         let request = DebugRequest::WriteVariable {
             plan,
             firmware,
@@ -1346,6 +1346,7 @@ impl Runtime {
     fn variable_plan(
         &mut self,
         arguments: &Value,
+        write: bool,
     ) -> Result<(AccessPlan, FirmwareIdentityPlan), JlinkError> {
         let (index, firmware) = self.load_symbol_planning_context("变量操作")?;
         let path = arguments
@@ -1353,7 +1354,11 @@ impl Runtime {
             .and_then(Value::as_str)
             .expect("MCP Schema guarantees variable.path");
         let selector = VariableSelector::new(path, element_slice(arguments)?)?;
-        let plan = self.symbol_cache.access_plan(&index, &selector)?;
+        let plan = if write {
+            index.write_plan(&selector)?
+        } else {
+            self.symbol_cache.access_plan(&index, &selector)?
+        };
         Ok((plan, firmware))
     }
 
@@ -2597,6 +2602,31 @@ mod hss_plan_tests {
 
     use super::{Runtime, collect_hss_leaf_fields, hss_plan_result};
     use crate::config::ConfigPaths;
+
+    #[test]
+    #[ignore = "requires the archived S1 IAR ELF under JLINK_TEST_IMAGES"]
+    fn iar_bench_phase_plan_is_offline_and_profile_bounded() {
+        let root = tempdir().unwrap();
+        let project = root.path().join("jlink-mcp.toml");
+        let elf = std::path::PathBuf::from(std::env::var("JLINK_TEST_IMAGES").unwrap())
+            .join("IMG-S1/HM_C095_SCM_App.out");
+        fs::write(&project, format!("[symbols]\nelf = '{}'\n[[profile.readable_ram]]\naddress = 536870912\nlength = 4096\n", elf.display())).unwrap();
+        let mut runtime = Runtime::new(
+            ConfigPaths::new(&project, root.path().join("user.toml")),
+            root.path().join("absent.exe"),
+            root.path().join("leases"),
+        );
+        let mut arguments = json!({
+            "action": "plan", "duration_s": 3, "rate_hz": 100,
+            "variables": [{"path":"gstHfpMotor.enPhase"}, {"path":"gstHfpMotor.stFeedback.bSpeedApplied"}, {"path":"gstHfpMotor.stBus.fRawV"}]
+        });
+        let plan = runtime.prepare_hss_start(&arguments).unwrap();
+        assert_eq!(hss_plan_result(&plan).unwrap()["sample_bytes"], 6);
+        arguments["variables"][0] = json!({"kind":"raw_address", "address":"0x200060E8", "length":1, "type":"u8", "endianness":"little"});
+        let error = runtime.prepare_hss_start(&arguments).unwrap_err();
+        assert!(error.message.contains("Profile readable RAM"));
+        assert!(runtime.attachment.is_none());
+    }
 
     #[test]
     fn raw_only_plan_is_offline_and_does_not_require_symbols_elf() {

@@ -286,6 +286,21 @@ struct DeviceInfo {
     core: u32,
 }
 
+impl DeviceInfo {
+    fn adjust_hss_read_ram(&mut self, device: &str) {
+        // 6.98a reports only the flash loader WorkRAM. Z20K146M.h defines
+        // SRAMU through 0x2001ffff. Do not override any other device/map,
+        // ordinary writes, or the independent profile check on each selector.
+        if device.eq_ignore_ascii_case("Z20K146M")
+            && self.ram_areas[0].address == 0x2000_0000
+            && self.ram_areas[0].size == 0x4000
+            && self.ram_areas[1..].iter().all(|area| area.size == 0)
+        {
+            self.ram_areas[0].size = 0x2_0000;
+        }
+    }
+}
+
 impl Default for DeviceInfo {
     fn default() -> Self {
         Self {
@@ -759,7 +774,19 @@ impl DllGateway {
         &mut self,
         device: &str,
     ) -> Result<DeviceMemoryMap, JlinkError> {
-        let info = self.device_info(device)?;
+        Self::memory_map_from_info(&self.device_info(device)?)
+    }
+
+    pub(crate) fn hss_read_memory_map(
+        &mut self,
+        device: &str,
+    ) -> Result<DeviceMemoryMap, JlinkError> {
+        let mut info = self.device_info(device)?;
+        info.adjust_hss_read_ram(device);
+        Self::memory_map_from_info(&info)
+    }
+
+    fn memory_map_from_info(info: &DeviceInfo) -> Result<DeviceMemoryMap, JlinkError> {
         let mut regions = Vec::new();
         regions.extend(
             info.flash_areas
@@ -2771,6 +2798,29 @@ mod tests {
     }
 
     #[test]
+    fn hss_workram_exception_is_exact_and_bounded() {
+        let mut info = super::DeviceInfo::default();
+        info.flash_areas[0].size = 0x0010_0000;
+        info.ram_areas[0] = super::DeviceArea {
+            address: 0x2000_0000,
+            size: 0x4000,
+        };
+        info.adjust_hss_read_ram("Z20K146MC");
+        assert_eq!(info.ram_areas[0].size, 0x4000);
+        let mut other = info;
+        other.ram_areas[1].size = 1;
+        other.adjust_hss_read_ram("Z20K146M");
+        assert_eq!(other.ram_areas[0].size, 0x4000);
+        info.adjust_hss_read_ram("Z20K146M");
+        let map = DllGateway::memory_map_from_info(&info).unwrap();
+        let classify = |addr, len| map.classify(MemoryRange::new(addr, len).unwrap());
+        assert_eq!(classify(0x2000_60e8, 1).unwrap(), MemoryRegionKind::Ram);
+        assert_eq!(classify(0x2001_ffff, 1).unwrap(), MemoryRegionKind::Ram);
+        assert!(classify(0x2001_ffff, 2).is_err());
+        assert_eq!(classify(0x2002_0000, 1).unwrap(), MemoryRegionKind::Mmio);
+    }
+
+    #[test]
     #[ignore = "requires the explicitly fingerprinted J-Link 6.98a DLL"]
     fn frozen_dll_reports_non_empty_device_flash_regions() {
         let path = PathBuf::from(
@@ -2786,6 +2836,21 @@ mod tests {
         println!("device={device}; regions={regions:?}");
         assert!(!regions.is_empty());
         assert!(regions.iter().all(|region| region.length() > 0));
+        if device == "Z20K146M" {
+            let map = gateway.device_memory_map(&device).unwrap();
+            let phase = MemoryRange::raw(0x2000_60e8, 1).unwrap();
+            assert_eq!(map.classify(phase).unwrap(), MemoryRegionKind::Mmio);
+            let hss = gateway.hss_read_memory_map(&device).unwrap();
+            assert_eq!(hss.classify(phase).unwrap(), MemoryRegionKind::Ram);
+            assert_eq!(
+                gateway
+                    .device_memory_map(&device)
+                    .unwrap()
+                    .classify(phase)
+                    .unwrap(),
+                MemoryRegionKind::Mmio
+            );
+        }
         if device == "S32K144" {
             assert_eq!(
                 regions,

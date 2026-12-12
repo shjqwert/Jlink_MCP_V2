@@ -185,6 +185,11 @@ impl SymbolIndex {
     pub fn access_plan(&self, selector: &VariableSelector) -> Result<AccessPlan, JlinkError> {
         resolve_access_plan(&self.index, &self.elf_sha256, selector)
     }
+
+    // Never reuse an enum-capable read plan for a write, including nested fields.
+    pub(crate) fn write_plan(&self, selector: &VariableSelector) -> Result<AccessPlan, JlinkError> {
+        plan_for_mode(&self.index, &self.elf_sha256, selector, LayoutMode::Write)
+    }
 }
 
 /// Observable cache sizes used to prove cache-key and invalidation behavior.
@@ -286,6 +291,11 @@ enum TypeNode {
         name: String,
         byte_size: u64,
         encoding: ScalarEncoding,
+    },
+    Enumeration {
+        name: Option<String>,
+        byte_size: u64,
+        underlying: TypeId,
     },
     Typedef {
         target: TypeId,
@@ -459,6 +469,18 @@ fn process_entry<R: Reader<Offset = usize>>(
     match tag {
         gimli::DW_TAG_compile_unit => record_compile_unit(dwarf, unit, entry, index)?,
         gimli::DW_TAG_base_type => record_base_type(entry, id, name, byte_size, index)?,
+        gimli::DW_TAG_enumeration_type => {
+            if let Some(underlying) = referenced_type {
+                index.types.insert(
+                    id,
+                    TypeNode::Enumeration {
+                        name,
+                        byte_size,
+                        underlying,
+                    },
+                );
+            }
+        }
         gimli::DW_TAG_typedef => {
             if let Some(target) = referenced_type {
                 index.types.insert(id, TypeNode::Typedef { target });
@@ -844,6 +866,21 @@ fn resolve_access_plan(
     elf_sha256: &str,
     selector: &VariableSelector,
 ) -> Result<AccessPlan, JlinkError> {
+    plan_for_mode(index, elf_sha256, selector, LayoutMode::Read)
+}
+
+#[derive(Clone, Copy)]
+enum LayoutMode {
+    Read,
+    Write,
+}
+
+fn plan_for_mode(
+    index: &DwarfIndex,
+    elf_sha256: &str,
+    selector: &VariableSelector,
+    mode: LayoutMode,
+) -> Result<AccessPlan, JlinkError> {
     let mut resolved = resolve_root(index, selector)?;
     for step in selector.steps()? {
         apply_selector_step(index, selector, &mut resolved, step)?;
@@ -852,11 +889,11 @@ fn resolve_access_plan(
     resolved.type_id = unwrapped.type_id;
     resolved.is_volatile |= unwrapped.is_volatile;
     let (layout, byte_size) = if let Some(slice) = selector.slice() {
-        let slice = resolve_slice(index, resolved.type_id, resolved.address, slice)?;
+        let slice = resolve_slice(index, resolved.type_id, resolved.address, slice, mode)?;
         resolved.address = slice.address;
         (slice.layout, slice.byte_size)
     } else {
-        let layout = layout_from_type(index, resolved.type_id, &mut BTreeSet::new())?;
+        let layout = layout_from_type(index, resolved.type_id, &mut BTreeSet::new(), mode)?;
         let Some(byte_size) = resolved
             .selected_storage_size
             .or_else(|| layout.byte_size())
@@ -1010,6 +1047,7 @@ fn resolve_slice(
     type_id: TypeId,
     address: u64,
     slice: ElementSlice,
+    mode: LayoutMode,
 ) -> Result<ResolvedSlice, JlinkError> {
     let (element, bound) = match index.types.get(&type_id) {
         Some(TypeNode::Array { element, count }) => (*element, *count),
@@ -1022,7 +1060,7 @@ fn resolve_slice(
     if bound.is_some_and(|bound| end > bound) {
         return Err(value_invalid("slice 超出固定数组边界"));
     }
-    let element_layout = layout_from_type(index, element, &mut BTreeSet::new())?;
+    let element_layout = layout_from_type(index, element, &mut BTreeSet::new(), mode)?;
     let element_size = element_layout
         .byte_size()
         .ok_or_else(|| type_unsupported("slice 元素类型没有固定大小"))?;
@@ -1088,6 +1126,7 @@ fn type_size(index: &DwarfIndex, type_id: TypeId) -> Result<u64, JlinkError> {
     match index.types.get(&type_id) {
         Some(
             TypeNode::Base { byte_size, .. }
+            | TypeNode::Enumeration { byte_size, .. }
             | TypeNode::Pointer { byte_size }
             | TypeNode::Structure { byte_size, .. }
             | TypeNode::Union { byte_size, .. },
@@ -1200,6 +1239,7 @@ fn layout_from_type(
     index: &DwarfIndex,
     type_id: TypeId,
     visiting: &mut BTreeSet<TypeId>,
+    mode: LayoutMode,
 ) -> Result<AccessLayout, JlinkError> {
     let type_id = unwrap_type(index, type_id)?.type_id;
     if !visiting.insert(type_id) {
@@ -1208,6 +1248,35 @@ fn layout_from_type(
         )));
     }
     let result = match index.types.get(&type_id) {
+        Some(TypeNode::Enumeration {
+            name,
+            byte_size,
+            underlying,
+        }) => {
+            if matches!(mode, LayoutMode::Write) {
+                return Err(type_unsupported("枚举仅支持读取和 HSS 采集"));
+            }
+            let base = unwrap_type(index, *underlying)?.type_id;
+            let Some(TypeNode::Base {
+                byte_size: width,
+                encoding,
+                ..
+            }) = index.types.get(&base)
+            else {
+                return Err(type_unsupported("枚举缺少整数基础类型"));
+            };
+            if width != byte_size
+                || !matches!(width, 1 | 2 | 4 | 8)
+                || !matches!(encoding, ScalarEncoding::Signed | ScalarEncoding::Unsigned)
+            {
+                return Err(type_unsupported("枚举宽度或整数编码不受支持"));
+            }
+            Ok(AccessLayout::Scalar {
+                name: name.clone().unwrap_or_else(|| "<anonymous-enum>".into()),
+                byte_size: *width,
+                encoding: *encoding,
+            })
+        }
         Some(TypeNode::Base {
             name,
             byte_size,
@@ -1226,14 +1295,14 @@ fn layout_from_type(
         Some(TypeNode::Pointer { .. }) => Err(type_unsupported("指针大小为 0")),
         Some(TypeNode::Structure { byte_size, members }) => Ok(AccessLayout::Structure {
             byte_size: *byte_size,
-            members: layout_members(index, members, visiting)?,
+            members: layout_members(index, members, visiting, mode)?,
         }),
         Some(TypeNode::Union { byte_size, members }) => Ok(AccessLayout::Union {
             byte_size: *byte_size,
-            members: layout_members(index, members, visiting)?,
+            members: layout_members(index, members, visiting, mode)?,
         }),
         Some(TypeNode::Array { element, count }) => Ok(AccessLayout::Array {
-            element: Box::new(layout_from_type(index, *element, visiting)?),
+            element: Box::new(layout_from_type(index, *element, visiting, mode)?),
             count: *count,
         }),
         Some(TypeNode::Typedef { .. } | TypeNode::Qualifier { .. }) => unreachable!(),
@@ -1247,6 +1316,7 @@ fn layout_members(
     index: &DwarfIndex,
     members: &[Member],
     visiting: &mut BTreeSet<TypeId>,
+    mode: LayoutMode,
 ) -> Result<Vec<AccessMember>, JlinkError> {
     members
         .iter()
@@ -1258,7 +1328,7 @@ fn layout_members(
                 normalized.storage_size,
                 normalized.dwarf_bit_offset,
                 normalized.bit_size,
-                layout_from_type(index, member.type_id, visiting)?,
+                layout_from_type(index, member.type_id, visiting, mode)?,
             ))
         })
         .collect()
@@ -1299,7 +1369,7 @@ fn collect_paths_for_type(
         return;
     };
     let type_id = unwrapped.type_id;
-    if layout_from_type(index, type_id, &mut BTreeSet::new())
+    if layout_from_type(index, type_id, &mut BTreeSet::new(), LayoutMode::Read)
         .ok()
         .and_then(|layout| layout.byte_size())
         .is_some()
@@ -1396,6 +1466,35 @@ fn sha256(data: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    #[ignore = "requires the two archived IAR bench ELFs under JLINK_TEST_IMAGES"]
+    fn iar_bench_enum_access() {
+        let root = std::env::var("JLINK_TEST_IMAGES").unwrap();
+        for (image, path, address, width) in [
+            ("IMG-S1", "gstHfpMotor.enPhase", 0x2000_60e8, 1),
+            ("IMG-O1-580", "gastHfpPredriverFault[1]", 0x2000_5ee0, 24),
+            (
+                "IMG-O1-580",
+                "gastHfpPredriverFault[1].enReadResult",
+                0x2000_5ee8,
+                1,
+            ),
+        ] {
+            let index = SymbolIndex::from_elf_path(
+                &Path::new(&root).join(image).join("HM_C095_SCM_App.out"),
+            )
+            .unwrap();
+            let selector = VariableSelector::new(path, None).unwrap();
+            let plan = index.access_plan(&selector).unwrap();
+            assert_eq!((plan.address(), plan.byte_size()), (address, width));
+            assert_eq!(
+                index.write_plan(&selector).unwrap_err().code,
+                ErrorCode::TypeUnsupported
+            );
+            println!("{image} {path} {address:#x} {width}");
+        }
+    }
+
     fn scalar_index(location: VariableLocation) -> DwarfIndex {
         DwarfIndex {
             types: BTreeMap::from([(
@@ -1415,6 +1514,51 @@ mod tests {
                 }],
             )]),
             ..DwarfIndex::default()
+        }
+    }
+
+    #[test]
+    fn enum_reads_need_matching_integer_storage_and_never_enable_writes() {
+        let mut index = scalar_index(VariableLocation::Static(0x2000_0000));
+        index.variables.get_mut("value").unwrap()[0].type_id = 2;
+        let selector = VariableSelector::new("value", None).unwrap();
+        for (width, encoding, valid) in [
+            (4, ScalarEncoding::Signed, true),
+            (4, ScalarEncoding::Unsigned, true),
+            (1, ScalarEncoding::Signed, false),
+            (0, ScalarEncoding::Unsigned, false),
+            (4, ScalarEncoding::Float, false),
+        ] {
+            index.types.insert(
+                1,
+                TypeNode::Base {
+                    name: "integer".into(),
+                    byte_size: 4,
+                    encoding,
+                },
+            );
+            index.types.insert(
+                2,
+                TypeNode::Enumeration {
+                    name: None,
+                    byte_size: width,
+                    underlying: 1,
+                },
+            );
+            let read = resolve_access_plan(&index, &"0".repeat(64), &selector);
+            if valid {
+                assert!(
+                    matches!(read.unwrap().layout(), AccessLayout::Scalar { encoding: actual, .. } if *actual == encoding)
+                );
+            } else {
+                assert_eq!(read.unwrap_err().code, ErrorCode::TypeUnsupported);
+            }
+            assert_eq!(
+                plan_for_mode(&index, &"0".repeat(64), &selector, LayoutMode::Write)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::TypeUnsupported
+            );
         }
     }
 
@@ -1564,7 +1708,7 @@ mod tests {
             ..DwarfIndex::default()
         };
         let slice = ElementSlice::new(0, 1_u64 << 63).expect("valid element range");
-        let error = resolve_slice(&index, 2, 0x2000_0000, slice)
+        let error = resolve_slice(&index, 2, 0x2000_0000, slice, LayoutMode::Read)
             .err()
             .expect("byte range overflows even though element range is valid");
         assert_eq!(error.code(), ErrorCode::SliceRequired);
