@@ -2,7 +2,9 @@
 
 通过 Codex 使用 SEGGER J-Link 调试 ARM Cortex-M 目标。Windows x64 Rust 实现，以独立 Worker 隔离 J-Link DLL 和目标会话。
 
-当前源码版本为 **1.2.4**。离线 HSS Viewer 的桌面波形图加高至 560 px，右侧滑轨可单独调整当前高亮通道的纵向位置。
+当前源码版本为 **1.2.5**。本版修复 HSS 停止后继续读取、零样本误报完成和 Worker 退出交接问题。Z20K146M 运行中附加与烧录分开选择设备，连接时不再自动恢复非运行态目标。验证范围见[台架故障与回归检查](docs/jlink-bench-regressions.md)。
+
+1.2.4 离线 HSS Viewer 的桌面波形图加高至 560 px，右侧滑轨可单独调整当前高亮通道的纵向位置。
 
 自 1.2.3 起，新 HSS 采集文件名包含 Windows 本地日期、当日序号和完整采集 ID，历史采集仍可按原有 ID 或恢复键查询。
 
@@ -96,10 +98,20 @@ rate measurement. When a source timestamp exceeds its host read completion plus
 the Start-call mapping bound, `source_host_clock_mismatch` marks degraded timing
 and disables period/runtime estimates. All raw records remain available; unknown
 loss evidence stays unknown. Do not truncate or rescale records to fit a request.
-The host `duration_s` interval starts after DLL Start returns; completion elapsed
-also includes Stop/tail drain. DLL/probe clock discrepancies require separate
-hardware investigation and cannot be corrected by relabelling source time.
+The host `duration_s` interval starts after DLL Start returns. Completion elapsed
+includes the final drain and Stop. The worker drains immediately available data
+before Stop and never calls Read after Stop. A capture with no complete records
+ends as `failed` with `FRAME_INVALID`. Historical captures keep their recorded
+status, so check `complete_records` before using them. DLL/probe clock discrepancies
+require separate hardware investigation and cannot be corrected by relabelling source time.
 
 Only the named device operator may use J-Link, including reads; code delegation
 does not transfer device ownership. For an authorized stimulus during HSS, use
-`return_when: started`, then the operator performs the allowed serialized write.
+`return_when: started`. When recording the stimulus is essential, check that
+`status` still reports `running` and at least one complete record before issuing
+the authorized write. A successful Start alone cannot establish data flow.
+The worker rejects new interleaved writes at or beyond the capture deadline.
+
+On Flash verification mismatch, the worker samples up to 16 bytes of the first
+differing range once more after the full comparison. The diagnostic result in
+`first_mismatch_recheck` never clears the original failure or repeats programming.

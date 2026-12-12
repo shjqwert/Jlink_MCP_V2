@@ -339,6 +339,12 @@ pub struct VerifyMismatch {
 }
 
 impl VerifyMismatch {
+    /// Address and contiguous byte count of the first differing range.
+    #[must_use]
+    pub const fn first_range(self) -> (u64, u64) {
+        (self.first_address, self.first_length)
+    }
+
     /// Converts the compact mismatch facts into the stable public error.
     #[must_use]
     pub fn into_error(self) -> JlinkError {

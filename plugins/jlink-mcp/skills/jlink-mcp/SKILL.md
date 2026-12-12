@@ -61,6 +61,13 @@ while disconnected it requires `after: run` or `halt`, performs a temporary
 diagnostic connection, and disconnects afterward. During an existing connection,
 omit `after` when validating; successful connect evidence can be reused.
 
+For Z20K146M keep the configured chip name. The worker attaches through Cortex-M4
+to preserve running RAM code. An initially halted or faulted target fails this
+attach without automatic recovery. Do not retry with a different chip name.
+Standalone verify uses the current connection. The first flash or erase may
+halt the CPU and reopen the device-specific connection for programming. Confirm
+the hardware is safe for that transition before requesting a mutation.
+
 For DWARF writes and HSS start, configure `symbols.elf` before verified flash or
 standalone verify. If the verified image covers the ELF load bytes at the same
 addresses, the Worker can reuse the match for this connection. After reconnect,

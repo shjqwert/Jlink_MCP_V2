@@ -21,8 +21,7 @@ use start_journal::StartBoundary;
 
 const READ_BUFFER_BYTES: usize = 64 * 1024;
 const DRAIN_INTERVAL: Duration = Duration::from_millis(1);
-const TAIL_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
-const TAIL_EMPTY_READS: u32 = 20;
+const FINAL_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub(crate) trait HssIo {
     fn start_hss(&mut self, plan: &HssStartPlan) -> Result<(), JlinkError>;
@@ -78,8 +77,6 @@ struct ActiveCapture {
     started: Instant,
     deadline: Instant,
     status: HssCaptureState,
-    tail_started: Option<Instant>,
-    consecutive_empty_tail_reads: u32,
     buffer: Vec<u8>,
     writer: Option<CaptureWriter>,
     incomplete_tail: Vec<u8>,
@@ -284,8 +281,6 @@ impl HssCoordinator {
             started,
             deadline,
             status,
-            tail_started: None,
-            consecutive_empty_tail_reads: 0,
             buffer: vec![0; READ_BUFFER_BYTES],
             writer: Some(writer),
             incomplete_tail: Vec::new(),
@@ -362,7 +357,7 @@ impl HssCoordinator {
         error
     }
 
-    /// Drains once before any dispatch and performs automatic Stop/tail drain.
+    /// Drains before dispatch and closes the stream at the deadline.
     pub(crate) fn advance<I: HssIo>(&mut self, io: &mut I) -> Result<bool, JlinkError> {
         self.advance_at(io, Instant::now())
     }
@@ -371,120 +366,69 @@ impl HssCoordinator {
         let Some(active) = self.active.as_mut() else {
             return Ok(false);
         };
-        let stopped_at = Instant::now();
-        if active.status.lifecycle() == HssRunState::Running {
-            io.stop_hss()?;
-            active
-                .status
-                .mark_stopping()
-                .expect("running capture enters stopping after successful shutdown Stop");
-            active.tail_started = Some(stopped_at);
+        if active.status.lifecycle() == HssRunState::Stopping {
+            return self.complete(Instant::now());
         }
-
-        loop {
-            let now = Instant::now();
-            let active = self
-                .active
-                .as_mut()
-                .expect("shutdown retains the active capture until terminal persistence");
-            let read = match drain_once(active, io, now) {
-                Ok(read) => read,
-                Err(error) => {
-                    let reported = error.clone();
-                    self.fail(error, now, true)?;
-                    return Err(reported);
-                }
-            };
-            if read == 0 {
-                active.consecutive_empty_tail_reads += 1;
-            } else {
-                active.consecutive_empty_tail_reads = 0;
-            }
-            if active.consecutive_empty_tail_reads >= TAIL_EMPTY_READS {
-                return self.fail(
-                    JlinkError::new(
-                        ErrorCode::WorkerUnavailable,
-                        "MCP 正常关闭在固定截止时间前停止了 HSS",
-                        false,
-                    ),
-                    now,
-                    true,
-                );
-            }
-            if now.saturating_duration_since(stopped_at) >= TAIL_DRAIN_TIMEOUT {
-                let error = JlinkError::new(
-                    ErrorCode::FrameInvalid,
-                    "MCP 正常关闭后的 HSS 尾排空未在 500 ms 内收敛",
-                    false,
-                );
-                self.fail(error.clone(), now, true)?;
-                return Err(error);
-            }
-            std::thread::sleep(DRAIN_INTERVAL);
+        let drain = drain_pending(active, io);
+        stop_after_drain(io, drain.as_ref().err())?;
+        if let Err(error) = drain {
+            self.fail(error.clone(), Instant::now(), true)?;
+            return Err(error);
         }
+        self.fail(
+            JlinkError::new(
+                ErrorCode::WorkerUnavailable,
+                "MCP 正常关闭在固定截止时间前停止了 HSS",
+                false,
+            ),
+            Instant::now(),
+            true,
+        )
     }
 
     fn advance_at<I: HssIo>(&mut self, io: &mut I, now: Instant) -> Result<bool, JlinkError> {
         let Some(active) = self.active.as_mut() else {
             return Ok(false);
         };
-        if active.status.lifecycle() == HssRunState::Running {
-            if let Err(error) = drain_once(active, io, now) {
-                let cleanup = io.stop_hss();
-                return match cleanup {
-                    Ok(()) => self.fail(error, now, true),
-                    Err(cleanup_error) => Err(error.with_detail(
-                        "hss_stop_cleanup",
-                        json!({
-                            "completed": false,
-                            "code": cleanup_error.code,
-                            "message": cleanup_error.message,
-                        }),
-                    )),
-                };
-            }
-            if now < active.deadline {
-                return Ok(false);
-            }
-            io.stop_hss()?;
-            active
-                .status
-                .mark_stopping()
-                .expect("running capture enters stopping after successful Stop");
-            active.tail_started = Some(now);
-            return Ok(false);
-        }
-
-        let tail_started = active
-            .tail_started
-            .expect("stopping capture has a tail-drain start");
-        let read = match drain_once(active, io, now) {
-            Ok(read) => read,
-            Err(error) => return self.fail(error, now, true),
-        };
-        if read == 0 {
-            active.consecutive_empty_tail_reads += 1;
-        } else {
-            active.consecutive_empty_tail_reads = 0;
-        }
-        if active.consecutive_empty_tail_reads >= TAIL_EMPTY_READS {
+        if active.status.lifecycle() == HssRunState::Stopping {
             return self.complete(now);
         }
-        if now.saturating_duration_since(tail_started) >= TAIL_DRAIN_TIMEOUT {
-            return self.fail(
-                JlinkError::new(
-                    ErrorCode::FrameInvalid,
-                    "HSS Stop 后 500 ms 内未达到 20 次连续空排空",
-                    false,
-                ),
-                now,
-                true,
-            );
+
+        let drain = if now >= active.deadline {
+            drain_pending(active, io)
+        } else {
+            drain_once(active, io, now).map(|_| ())
+        };
+        if drain.is_ok() && now < active.deadline {
+            return Ok(false);
         }
+        stop_after_drain(io, drain.as_ref().err())?;
+        if let Err(error) = drain {
+            return self.fail(error, Instant::now().max(now), true);
+        }
+        active
+            .status
+            .mark_stopping()
+            .expect("running capture enters stopping after successful Stop");
         Ok(false)
     }
 
     fn complete(&mut self, now: Instant) -> Result<bool, JlinkError> {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.complete_records == 0)
+        {
+            return self.fail(
+                JlinkError::new(
+                    ErrorCode::FrameInvalid,
+                    "HSS 排空结束后没有完整采样帧",
+                    false,
+                ),
+                now,
+                false,
+            );
+        }
         let mut active = self
             .active
             .take()
@@ -632,10 +576,11 @@ impl HssCoordinator {
         let Some(active) = self.active.as_mut() else {
             return Ok(None);
         };
-        if active.status.lifecycle() != HssRunState::Running {
+        // The IPC wait can cross the deadline after the last drain tick.
+        if active.status.lifecycle() != HssRunState::Running || started_at >= active.deadline {
             return Err(JlinkError::new(
                 ErrorCode::OperationConflict,
-                "HSS 尾排空期间不能交错目标写入",
+                "HSS 已到截止时间或正在停止，不能开始交错目标写入",
                 true,
             ));
         }
@@ -707,6 +652,35 @@ fn validate_recovered_capture_id(
     }
 }
 
+// The incident dumps all returned into the post-Stop Read call site.
+// Drain only immediately available data while the stream is still owned.
+fn drain_pending<I: HssIo>(active: &mut ActiveCapture, io: &mut I) -> Result<(), JlinkError> {
+    let started = Instant::now();
+    while drain_once(active, io, Instant::now())? != 0 {
+        if started.elapsed() >= FINAL_DRAIN_TIMEOUT {
+            return Err(JlinkError::new(
+                ErrorCode::FrameInvalid,
+                "HSS 停止前连续排空 500 ms 仍未读空",
+                false,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn stop_after_drain<I: HssIo>(io: &mut I, failure: Option<&JlinkError>) -> Result<(), JlinkError> {
+    // Runtime quarantine is selected by the top-level error code.
+    io.stop_hss().map_err(|stop| match failure {
+        Some(error) => stop.with_detail(
+            "hss_drain_failure",
+            json!({
+                "code": error.code, "message": error.message,
+            }),
+        ),
+        None => stop,
+    })
+}
+
 fn drain_once<I: HssIo>(
     active: &mut ActiveCapture,
     io: &mut I,
@@ -756,16 +730,12 @@ fn drain_once<I: HssIo>(
                 .saturating_add(u64::try_from(read / record_bytes).unwrap_or(u64::MAX)),
         );
     }
-    let phase = if active.status.lifecycle() == HssRunState::Running {
-        CapturePhase::Live
-    } else {
-        CapturePhase::Tail
-    };
+    debug_assert_eq!(active.status.lifecycle(), HssRunState::Running);
     active
         .writer
         .as_mut()
         .expect("active capture owns a writer")
-        .append(host_elapsed_us, phase, &active.buffer[..read])?;
+        .append(host_elapsed_us, CapturePhase::Live, &active.buffer[..read])?;
     active
         .incomplete_tail
         .extend_from_slice(&active.buffer[..read]);
@@ -776,7 +746,7 @@ fn drain_once<I: HssIo>(
         &active.incomplete_tail[..complete_bytes],
         host_elapsed_us,
     )?;
-    if phase == CapturePhase::Live && active.complete_records > previous_complete_records {
+    if active.complete_records > previous_complete_records {
         active.quality.record_live_arrival(host_elapsed_us);
     }
     let tail = active.incomplete_tail.split_off(complete_bytes);
@@ -895,6 +865,7 @@ mod tests {
             buffer: &mut [u8],
             _record_bytes: usize,
         ) -> Result<HssReadOutcome, JlinkError> {
+            assert!(!self.calls.contains(&"stop"), "Read after Stop");
             self.calls.push("drain");
             let (bytes, overflow_confirmed) = self
                 .reads
@@ -984,20 +955,15 @@ mod tests {
         coordinator
             .advance_at(io, started + Duration::from_secs(1))
             .expect("deadline drain and Stop");
-        for index in 1..=100 {
-            if coordinator
-                .advance_at(
-                    io,
-                    started + Duration::from_secs(1) + Duration::from_millis(index),
-                )
-                .expect("tail drain")
-            {
-                return coordinator
-                    .status(capture_id, Instant::now())
-                    .expect("terminal quality snapshot");
-            }
-        }
-        panic!("tail drain did not complete")
+        assert_eq!(io.calls.last(), Some(&"stop"));
+        assert!(
+            coordinator
+                .advance_at(io, started + Duration::from_millis(1001))
+                .unwrap()
+        );
+        coordinator
+            .status(capture_id, Instant::now())
+            .expect("terminal snapshot")
     }
 
     fn quality_capture(reads: impl IntoIterator<Item = (Vec<u8>, bool)>) -> HssRunSnapshot {
@@ -1152,6 +1118,45 @@ mod tests {
     }
 
     #[test]
+    fn queued_write_must_not_start_after_deadline_before_next_worker_tick() {
+        let (_root, mut coordinator) = open_coordinator();
+        let mut io = ScriptedHss::healthy([record(0, 1), record(1, 2)]);
+        let id = coordinator
+            .start(
+                "260106173",
+                &target(),
+                start_plan(),
+                TEST_CAPTURE_MAX_BYTES,
+                &mut io,
+                |_| Ok(()),
+            )
+            .unwrap()
+            .snapshot
+            .capture_id;
+        let deadline = coordinator.active.as_ref().unwrap().deadline;
+        let before = deadline.checked_sub(Duration::from_micros(100)).unwrap();
+        coordinator.advance_at(&mut io, before).unwrap();
+        let token = coordinator
+            .begin_write("valid", HssWriteKind::VariableWrite, before, before)
+            .unwrap();
+        io.calls.push("write");
+        coordinator.finish_write(token, before, Ok(()));
+        coordinator
+            .advance_at(&mut io, before + Duration::from_micros(50))
+            .unwrap();
+        let result = coordinator.begin_write("late", HssWriteKind::VariableWrite, before, deadline);
+        assert!(matches!(result, Err(error) if error.code == ErrorCode::OperationConflict));
+        let snapshot = complete_capture(&mut coordinator, &mut io, &id);
+        assert_eq!(snapshot.writes.len(), 1);
+        assert_eq!(snapshot.writes[0].result, HssWriteResult::Succeeded);
+        assert_eq!(snapshot.writes[0].samples_after_next_drain, Some(2));
+        assert_eq!(
+            io.calls,
+            ["start", "drain", "write", "drain", "drain", "stop"]
+        );
+    }
+
+    #[test]
     fn t_p3_run_prioritizes_drain_records_failed_write_and_completes_tail() {
         let first_record = [1_u32.to_le_bytes(), 10_u32.to_le_bytes()].concat();
         let second_record = [2_u32.to_le_bytes(), 20_u32.to_le_bytes()].concat();
@@ -1201,15 +1206,12 @@ mod tests {
         coordinator
             .advance_at(&mut io, started + Duration::from_secs(1))
             .expect("deadline performs internal stop");
-        for index in 1..=20 {
-            let completed = coordinator
-                .advance_at(
-                    &mut io,
-                    started + Duration::from_secs(1) + Duration::from_millis(index),
-                )
-                .expect("tail drain");
-            assert_eq!(completed, index == 20);
-        }
+        assert_eq!(io.calls.last(), Some(&"stop"));
+        assert_eq!(
+            coordinator.status(&capture_id, started).unwrap().state,
+            HssRunState::Stopping
+        );
+        assert!(coordinator.advance(&mut io).unwrap());
 
         let snapshot = coordinator.status(&capture_id, Instant::now()).unwrap();
         assert_eq!(snapshot.state, HssRunState::Completed);
@@ -1226,7 +1228,7 @@ mod tests {
         );
         assert_eq!(&io.calls[..4], ["start", "drain", "write", "drain"]);
         assert_eq!(io.calls.iter().filter(|call| **call == "stop").count(), 1);
-        assert!(snapshot.drain.calls >= 23);
+        assert_eq!(snapshot.drain.calls, 3);
         assert!(
             coordinator
                 .store
@@ -1315,7 +1317,7 @@ mod tests {
         assert_eq!(snapshot.state, HssRunState::Failed);
         assert_eq!(snapshot.failure_code, Some(ErrorCode::WorkerUnavailable));
         assert!(snapshot.partial_available);
-        assert_eq!(io.calls[0..2], ["start", "stop"]);
+        assert_eq!(io.calls, ["start", "drain", "drain", "stop"]);
         assert_eq!(io.calls.iter().filter(|call| **call == "stop").count(), 1);
         assert!(
             coordinator
@@ -1352,6 +1354,7 @@ mod tests {
             .shutdown(&mut io)
             .expect_err("tail drain failure must reach the owning MCP");
         assert_eq!(error.code, ErrorCode::FrameInvalid);
+        assert_eq!(io.calls, ["start", "drain", "stop"]);
         let snapshot = coordinator
             .status(&capture_id, Instant::now())
             .expect("failed capture remains queryable");
@@ -1555,6 +1558,89 @@ mod tests {
     }
 
     #[test]
+    fn no_complete_record_fails_after_tail_and_retains_only_actual_bytes() {
+        for bytes in [vec![], vec![1, 2, 3]] {
+            let (root, mut coordinator) = open_coordinator();
+            let partial = !bytes.is_empty();
+            let mut io = ScriptedHss::healthy([bytes]);
+            let id = coordinator
+                .start(
+                    "260106173",
+                    &target(),
+                    start_plan(),
+                    TEST_CAPTURE_MAX_BYTES,
+                    &mut io,
+                    |_| Ok(()),
+                )
+                .unwrap()
+                .snapshot
+                .capture_id;
+            let snapshot = complete_capture(&mut coordinator, &mut io, &id);
+            assert_eq!(snapshot.state, HssRunState::Failed);
+            assert_eq!(snapshot.failure_code, Some(ErrorCode::FrameInvalid));
+            assert_eq!(snapshot.complete_records, 0);
+            assert_eq!(snapshot.partial_available, partial);
+            assert!(!coordinator.is_active());
+            let duplicate = coordinator
+                .start(
+                    "260106173",
+                    &target(),
+                    start_plan(),
+                    TEST_CAPTURE_MAX_BYTES,
+                    &mut io,
+                    |_| panic!("must not replay"),
+                )
+                .unwrap();
+            assert!(!duplicate.started_new);
+            assert_eq!(duplicate.snapshot, snapshot);
+            assert_eq!(io.calls.iter().filter(|call| **call == "stop").count(), 1);
+            drop(coordinator);
+            let recovered = HssCoordinator::open(root.path(), "260106173").unwrap();
+            assert_eq!(recovered.status(&id, Instant::now()).unwrap(), snapshot);
+        }
+    }
+
+    #[test]
+    fn empty_deadline_read_stops_without_polling_again() {
+        let snapshot = quality_capture([(vec![], false), (record(1, 7), false)]);
+        assert_eq!(snapshot.state, HssRunState::Failed);
+        assert_eq!(snapshot.complete_records, 0);
+    }
+
+    #[test]
+    fn drain_error_must_not_mask_uncertain_stop() {
+        let (_root, mut coordinator) = open_coordinator();
+        let mut io = ScriptedHss::healthy([]);
+        io.reads.push_back(Err(JlinkError::new(
+            ErrorCode::FrameInvalid,
+            "read failed",
+            false,
+        )));
+        io.stop_error = Some(JlinkError::new(
+            ErrorCode::TargetRecoveryFailed,
+            "stop failed",
+            false,
+        ));
+        coordinator
+            .start(
+                "260106173",
+                &target(),
+                start_plan(),
+                TEST_CAPTURE_MAX_BYTES,
+                &mut io,
+                |_| Ok(()),
+            )
+            .unwrap();
+        let error = coordinator.advance(&mut io).unwrap_err();
+        assert_eq!(error.code, ErrorCode::TargetRecoveryFailed);
+        assert_eq!(
+            error.details.unwrap()["hss_drain_failure"]["code"],
+            "FRAME_INVALID"
+        );
+        assert_eq!(io.calls, ["start", "drain", "stop"]);
+    }
+
+    #[test]
     fn incomplete_tail_completes_with_degraded_integrity_and_is_not_discarded() {
         let mut bytes = [1_u32.to_le_bytes(), 10_u32.to_le_bytes()].concat();
         bytes.push(0xAA);
@@ -1574,14 +1660,8 @@ mod tests {
         coordinator
             .advance_at(&mut io, started + Duration::from_secs(1))
             .expect("deadline stop");
-        for index in 1..=20 {
-            coordinator
-                .advance_at(
-                    &mut io,
-                    started + Duration::from_secs(1) + Duration::from_millis(index),
-                )
-                .expect("tail drain");
-        }
+        assert!(coordinator.shutdown(&mut io).unwrap());
+        assert_eq!(io.calls, ["start", "drain", "drain", "stop"]);
         let snapshot = coordinator
             .status(&outcome.snapshot.capture_id, Instant::now())
             .expect("degraded capture remains queryable");

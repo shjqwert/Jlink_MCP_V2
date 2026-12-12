@@ -28,8 +28,21 @@ use windows_sys::Win32::{
 };
 
 fn log_hss_boundary(message: &str) {
+    log_native_boundary("hss", message);
+}
+
+// Match native calls to Windows PnP events without issuing another probe request.
+fn log_native_boundary(scope: &str, message: &str) {
     use std::io::Write as _;
-    let _ = writeln!(std::io::stderr().lock(), "hss {message}");
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let unix_us = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros();
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "{scope} {message} unix_us={unix_us}"
+    );
 }
 
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -60,6 +73,7 @@ type SelectTifFn = unsafe extern "C" fn(i32) -> i32;
 type SetSpeedFn = unsafe extern "C" fn(i32);
 type ConnectFn = unsafe extern "C" fn() -> i32;
 type SelectProbeFn = unsafe extern "C" fn(u32) -> i32;
+type GetSerialFn = unsafe extern "C" fn() -> i32;
 type GetU32Fn = unsafe extern "C" fn() -> u32;
 type GetCharFn = unsafe extern "C" fn() -> i8;
 type HaltFn = unsafe extern "C" fn() -> i8;
@@ -90,6 +104,8 @@ struct DllDiagnosticBuffer {
     bytes: [u8; DLL_DIAGNOSTIC_BYTES],
     len: usize,
     truncated: bool,
+    sram_init_begin: bool,
+    sram_init_end: bool,
 }
 
 impl DllDiagnosticBuffer {
@@ -98,17 +114,28 @@ impl DllDiagnosticBuffer {
             bytes: [0; DLL_DIAGNOSTIC_BYTES],
             len: 0,
             truncated: false,
+            sram_init_begin: false,
+            sram_init_end: false,
         }
     }
 
     fn clear(&mut self) {
         self.len = 0;
         self.truncated = false;
+        self.sram_init_begin = false;
+        self.sram_init_end = false;
     }
 
     fn append(&mut self, label: &[u8], message: &[u8]) {
         if message.is_empty() {
             return;
+        }
+        // Record script reports even after the bounded text buffer fills.
+        // Missing reports do not establish that target RAM was untouched.
+        match message.trim_ascii() {
+            b"Init SRAM Begin" => self.sram_init_begin = true,
+            b"Init SRAM End" => self.sram_init_end = true,
+            _ => {}
         }
         if self.len != 0 {
             self.copy_bytes(b"\n");
@@ -287,7 +314,7 @@ struct Api {
     set_speed: SetSpeedFn,
     connect: ConnectFn,
     select_probe: SelectProbeFn,
-    get_serial: GetU32Fn,
+    get_serial: GetSerialFn,
     get_target_id: GetU32Fn,
     get_dll_version: GetU32Fn,
     is_connected: GetCharFn,
@@ -384,6 +411,43 @@ pub(crate) struct TargetObservation {
     pub(crate) target_state: TargetState,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConnectionMode {
+    Device,
+    RunningAttach,
+}
+
+impl ConnectionMode {
+    fn for_debug(device: &str) -> Self {
+        // Z20K146M SetupTarget clears 16 KiB of SRAM including live .hfp_fast.
+        if device.trim().eq_ignore_ascii_case("Z20K146M") {
+            Self::RunningAttach
+        } else {
+            Self::Device
+        }
+    }
+
+    fn dll_device(self, configured: &str) -> &str {
+        match self {
+            Self::RunningAttach => "Cortex-M4",
+            Self::Device => configured,
+        }
+    }
+
+    fn check_attach(self, begin: bool, end: bool, state: TargetState) -> Result<(), JlinkError> {
+        if self == Self::RunningAttach && (begin || end || state != TargetState::Running) {
+            return Err(JlinkError::new(
+                ErrorCode::TargetConnectFailed,
+                format!(
+                    "Z20K146M 运行中附加失败：状态 {state:?}，SRAM 初始化报告 begin={begin}, end={end}；未执行自动恢复"
+                ),
+                false,
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// The only owner allowed to hold the J-Link module and future function pointers.
 ///
 /// The `Rc` marker intentionally keeps this value on one Worker thread. V1 DLL
@@ -393,9 +457,11 @@ pub(crate) struct DllGateway {
     module: HMODULE,
     api: Api,
     opened: bool,
-    connected_spec: Option<TargetConnectionSpec>,
+    connected_spec: Option<(TargetConnectionSpec, ConnectionMode)>,
     target_id: Option<u32>,
-    hss_started: bool,
+    // Keep the exact Start allocation alive until Stop returns. Do not rely
+    // on the DLL making a synchronous copy of the descriptors.
+    hss_blocks: Option<Vec<HssBlock>>,
     quarantined: bool,
     path: PathBuf,
     _single_thread: PhantomData<Rc<()>>,
@@ -439,7 +505,7 @@ impl DllGateway {
             opened: false,
             connected_spec: None,
             target_id: None,
-            hss_started: false,
+            hss_blocks: None,
             quarantined: false,
             path: path.to_path_buf(),
             _single_thread: PhantomData,
@@ -459,7 +525,6 @@ impl DllGateway {
     pub(crate) fn quarantine(&mut self) {
         self.quarantined = true;
         self.opened = false;
-        self.hss_started = false;
         self.connected_spec = None;
         self.target_id = None;
     }
@@ -513,7 +578,7 @@ impl DllGateway {
         &mut self,
         plan: &jlink_domain::HssStartPlan,
     ) -> Result<(), JlinkError> {
-        if self.hss_started {
+        if self.hss_blocks.is_some() || self.quarantined {
             return Err(JlinkError::new(
                 ErrorCode::OperationConflict,
                 "DLL 已持有一个活动 HSS 采集",
@@ -556,6 +621,7 @@ impl DllGateway {
             .hss
             .start
             .expect("HSS preflight requires the complete export set");
+        reset_dll_diagnostics();
         log_hss_boundary("native_call=Start boundary=enter");
         // SAFETY: block layout and call signature are frozen by F0-A; the unique
         // gateway owns the live target and serializes every DLL call.
@@ -564,9 +630,14 @@ impl DllGateway {
             "native_call=Start boundary=return result={result}"
         ));
         if result < 0 {
-            return Err(hss_start_error(result));
+            return Err(attach_dll_diagnostics(
+                hss_start_error(result)
+                    .with_detail("block_count", json!(block_count))
+                    .with_detail("period_us", json!(period_us))
+                    .with_detail("record_bytes", json!(plan.frame_layout().record_bytes())),
+            ));
         }
-        self.hss_started = true;
+        self.hss_blocks = Some(blocks);
         Ok(())
     }
 
@@ -577,6 +648,13 @@ impl DllGateway {
         record_bytes: usize,
     ) -> Result<usize, JlinkError> {
         const SENTINEL: u8 = 0xA5;
+        if self.hss_blocks.is_none() || self.quarantined {
+            return Err(JlinkError::new(
+                ErrorCode::InvalidStateTransition,
+                "HSS Read 仅允许在成功 Start 和 Stop 之间调用",
+                false,
+            ));
+        }
         if record_bytes == 0 || record_bytes > buffer.len() {
             return Err(JlinkError::new(
                 ErrorCode::FrameInvalid,
@@ -620,9 +698,9 @@ impl DllGateway {
         }
     }
 
-    /// Stops the active HSS stream exactly once before tail drain.
+    /// Stops the active HSS stream exactly once after the final read.
     pub(crate) fn stop_hss(&mut self) -> Result<(), JlinkError> {
-        if !self.hss_started {
+        if self.hss_blocks.is_none() || self.quarantined {
             return Err(JlinkError::new(
                 ErrorCode::InvalidStateTransition,
                 "DLL 没有可停止的活动 HSS 采集",
@@ -634,20 +712,19 @@ impl DllGateway {
             .hss
             .stop
             .expect("HSS preflight requires the complete export set");
-        // Mark consumed before interpreting the result so cleanup never retries a
-        // failed Stop against an uncertain DLL state.
-        self.hss_started = false;
         log_hss_boundary("native_call=Stop boundary=enter");
         // SAFETY: the unique gateway owns the matching successful Start call.
         let result = unsafe { stop() };
         log_hss_boundary(&format!("native_call=Stop boundary=return result={result}"));
         if result < 0 {
+            self.quarantine();
             return Err(JlinkError::new(
                 ErrorCode::TargetRecoveryFailed,
                 format!("JLINK_HSS_Stop 返回失败状态 {result}"),
                 false,
             ));
         }
+        self.hss_blocks = None;
         Ok(())
     }
 
@@ -996,11 +1073,47 @@ impl DllGateway {
         Ok(actual)
     }
 
+    /// Only called after mutation-specific image/range checks. Never retry a lost
+    /// connection or let the device script initialize RAM while the core runs.
+    pub(crate) fn select_program_device(
+        &mut self,
+        spec: &TargetConnectionSpec,
+        facts: &mut ProgramExecutionFacts,
+    ) -> Result<bool, JlinkError> {
+        let Some((current, mode)) = &self.connected_spec else {
+            return Err(target_connection_error("烧录前没有活动连接"));
+        };
+        if current != spec || self.hss_blocks.is_some() || self.quarantined {
+            return Err(target_connection_error(
+                "烧录连接与活动目标不一致或网关不可切换",
+            ));
+        }
+        if *mode == ConnectionMode::Device {
+            return Ok(false);
+        }
+        let previous_id = self.target_id;
+        self.device_info(spec.device())?;
+        if previous_id.is_none() || !self.is_connected()? {
+            return Err(target_connection_error("烧录前目标已失联，未尝试重连"));
+        }
+        facts.dispatch_non_flash_side_effect();
+        require_flash_reset_halted(self.halt_and_observe()?)?;
+        self.close_target();
+        let observed = self.open_with_mode(spec, ConnectionMode::Device)?;
+        if Some(observed.target_id) != previous_id {
+            return Err(target_connection_error("切换烧录配置后目标 ID 发生变化"));
+        }
+        require_flash_reset_halted(observed.target_state)?;
+        Ok(true)
+    }
+
     fn prepare_flash_operation(
         &mut self,
         facts: &mut ProgramExecutionFacts,
     ) -> Result<(), JlinkError> {
-        if self.connected_spec.is_none() || !self.is_connected()? {
+        if !matches!(self.connected_spec, Some((_, ConnectionMode::Device)))
+            || !self.is_connected()?
+        {
             return Err(target_connection_error(
                 "Flash 操作要求同一 DLL 会话已确认具体器件选择和目标连接",
             ));
@@ -1118,8 +1231,16 @@ impl DllGateway {
         &mut self,
         spec: &TargetConnectionSpec,
     ) -> Result<TargetObservation, JlinkError> {
+        self.open_with_mode(spec, ConnectionMode::for_debug(spec.device()))
+    }
+
+    fn open_with_mode(
+        &mut self,
+        spec: &TargetConnectionSpec,
+        mode: ConnectionMode,
+    ) -> Result<TargetObservation, JlinkError> {
         spec.validate()?;
-        if self.opened {
+        if self.opened || self.quarantined {
             return Err(JlinkError::new(
                 ErrorCode::OperationConflict,
                 "Worker 已持有一个活动目标，切换前必须断开",
@@ -1129,6 +1250,9 @@ impl DllGateway {
         // Unknown names can open a modal picker in older DLLs despite SuppressGUI.
         // Validate against this DLL's database before opening or selecting a probe.
         self.device_info(spec.device())?;
+        if mode == ConnectionMode::RunningAttach {
+            self.device_info(mode.dll_device(spec.device()))?;
+        }
         self.exec_command("SuppressGUI = 1")?;
         // SAFETY: the unique gateway serializes calls using the frozen 6.98a ABI.
         let selected = unsafe { (self.api.select_probe)(spec.probe_serial()) };
@@ -1152,7 +1276,7 @@ impl DllGateway {
             ))));
         }
         self.opened = true;
-        let result = self.configure_open_target(spec);
+        let result = self.configure_open_target(spec, mode);
         if result.is_err() {
             self.close_target();
         }
@@ -1162,11 +1286,13 @@ impl DllGateway {
     fn configure_open_target(
         &mut self,
         spec: &TargetConnectionSpec,
+        mode: ConnectionMode,
     ) -> Result<TargetObservation, JlinkError> {
         self.exec_command("SetRestartOnClose = 0")?;
         self.exec_command("SetSkipDebugDeInit = 1")?;
         self.exec_command("HideDeviceSelection = 1")?;
-        self.exec_command(&format!("device = {}", spec.device()))?;
+        self.exec_command(&format!("device = {}", mode.dll_device(spec.device())))?;
+        log_native_boundary("target", &format!("connection_mode={mode:?}"));
         let interface = match spec.interface() {
             TargetInterface::Swd => 1,
             TargetInterface::Jtag => 0,
@@ -1187,28 +1313,39 @@ impl DllGateway {
         })?;
         // SAFETY: the unique gateway serializes calls using the frozen 6.98a ABI.
         unsafe { (self.api.set_speed)(speed) };
+        reset_dll_diagnostics();
+        log_native_boundary("target", "native_call=Connect boundary=enter");
         // SAFETY: the unique gateway serializes calls using the frozen 6.98a ABI.
         let connected = unsafe { (self.api.connect)() };
-        if connected < 0 || !self.is_connected()? {
-            return Err(target_connection_error(format!(
-                "JLINKARM_Connect 返回 {connected}"
+        let (begin, end) = {
+            let log = DLL_DIAGNOSTICS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (log.sram_init_begin, log.sram_init_end)
+        };
+        log_native_boundary(
+            "target",
+            &format!(
+                "native_call=Connect boundary=return result={connected} sram_init_begin_reported={begin} sram_init_end_reported={end}"
+            ),
+        );
+        if connected < 0 {
+            return Err(attach_dll_diagnostics(connect_error(connected)));
+        }
+        if !self.is_connected().map_err(attach_dll_diagnostics)? {
+            return Err(attach_dll_diagnostics(target_connection_error(
+                "JLINKARM_Connect 已返回，但 JLINKARM_IsConnected 未确认连接",
             )));
         }
-        // SAFETY: the target connection is active and the getter has no arguments.
-        let actual_serial = unsafe { (self.api.get_serial)() };
-        if actual_serial != spec.probe_serial() {
-            return Err(target_connection_error(format!(
-                "探针身份不匹配：期望 {}，实际 {actual_serial}",
-                spec.probe_serial()
-            )));
-        }
+        self.confirm_probe_serial(spec.probe_serial())?;
         // SAFETY: the target connection is active and the getter has no arguments.
         let target_id = unsafe { (self.api.get_target_id)() };
         if target_id == 0 {
             return Err(target_connection_error("JLINKARM_GetId 返回零"));
         }
         let target_state = self.observe_target_state()?;
-        self.connected_spec = Some(spec.clone());
+        mode.check_attach(begin, end, target_state)?;
+        self.connected_spec = Some((spec.clone(), mode));
         self.target_id = Some(target_id);
         Ok(TargetObservation {
             target_id,
@@ -1216,20 +1353,49 @@ impl DllGateway {
         })
     }
 
+    fn confirm_probe_serial(&self, expected: u32) -> Result<(), JlinkError> {
+        // Initial identification shares the Connect diagnostic window. A later
+        // validation is an independent check and must not inherit old messages.
+        if self.connected_spec.is_some() {
+            reset_dll_diagnostics();
+        }
+        log_native_boundary("target", "native_call=GetSN boundary=enter");
+        // SAFETY: the active gateway serializes this no-argument signed getter.
+        let result = unsafe { (self.api.get_serial)() };
+        // Preserve negative status codes without logging the probe identifier.
+        let identity = validate_probe_serial(expected, result);
+        let outcome = if result < 0 {
+            result.to_string()
+        } else if identity.is_ok() {
+            "match".to_owned()
+        } else {
+            "mismatch".to_owned()
+        };
+        log_native_boundary(
+            "target",
+            &format!("native_call=GetSN boundary=return result={outcome}"),
+        );
+        identity.map_err(attach_dll_diagnostics)?;
+        reset_dll_diagnostics();
+        Ok(())
+    }
+
     /// Closes the target and clears all gateway-local session facts.
     pub(crate) fn close_target(&mut self) {
-        if self.hss_started
+        if self.quarantined {
+            return;
+        }
+        if self.hss_blocks.is_some()
             && let Err(error) = self.stop_hss()
         {
             eprintln!("HSS 安全停止失败，跳过后续目标 DLL 调用：{error}");
-            self.opened = false;
-            self.connected_spec = None;
-            self.target_id = None;
             return;
         }
         if self.opened {
+            log_native_boundary("target", "native_call=Close boundary=enter");
             // SAFETY: the matching open handle is owned by this gateway.
             unsafe { (self.api.close)() };
+            log_native_boundary("target", "native_call=Close boundary=return");
         }
         self.opened = false;
         self.connected_spec = None;
@@ -1633,7 +1799,7 @@ impl DllGateway {
         reusable_checks: Option<&[ValidationCheck]>,
         running_background_access: Option<&ValidationCheck>,
     ) -> ValidationReport {
-        let spec = self
+        let (spec, mode) = self
             .connected_spec
             .as_ref()
             .expect("validation requires an open target");
@@ -1664,14 +1830,15 @@ impl DllGateway {
             ),
             reusable_check(reusable_checks, ValidationCheckKind::ProbeIdentity).unwrap_or_else(
                 || {
-                    // SAFETY: the target connection is active and the getter has no arguments.
-                    let actual_serial = unsafe { (self.api.get_serial)() };
-                    check(
-                        ValidationCheckKind::ProbeIdentity,
-                        actual_serial == spec.probe_serial(),
-                        format!("期望 {}，实际 {actual_serial}", spec.probe_serial()),
-                        "检查 probe.serial、USB 连接和探针占用状态",
-                    )
+                    let kind = ValidationCheckKind::ProbeIdentity;
+                    match self.confirm_probe_serial(spec.probe_serial()) {
+                        Ok(()) => passed_check(kind, format!("探针序列号 {}", spec.probe_serial())),
+                        Err(error) => failed_check(
+                            kind,
+                            error.message,
+                            "检查 probe.serial、USB 连接和探针占用状态",
+                        ),
+                    }
                 },
             ),
             match target_state_result {
@@ -1680,7 +1847,11 @@ impl DllGateway {
                         check(
                             ValidationCheckKind::TargetIdentity,
                             target_id.is_some_and(|value| value != 0),
-                            format!("device={}，target_id={target_id:?}", spec.device()),
+                            format!(
+                                "device={}，dll_device={}，target_id={target_id:?}",
+                                spec.device(),
+                                mode.dll_device(spec.device())
+                            ),
                             "检查目标供电、器件型号和 SWD/JTAG 接线",
                         )
                     }),
@@ -1850,15 +2021,22 @@ fn finish_download_after_segments(
 
 impl Drop for DllGateway {
     fn drop(&mut self) {
+        self.close_target();
         if self.quarantined {
             // Do not call Close/Stop or run DLL unload callbacks on this thread.
             // The process owns the remaining module until it terminates.
+            // An unconfirmed Stop may still reference the descriptors.
+            std::mem::forget(self.hss_blocks.take());
             return;
         }
-        self.close_target();
         if !self.module.is_null() {
+            log_native_boundary("target", "native_call=FreeLibrary boundary=enter");
             // SAFETY: `module` was returned by LoadLibraryExW and is freed exactly once here.
-            let _ = unsafe { FreeLibrary(self.module) };
+            let result = unsafe { FreeLibrary(self.module) };
+            log_native_boundary(
+                "target",
+                &format!("native_call=FreeLibrary boundary=return result={result}"),
+            );
         }
     }
 }
@@ -1922,6 +2100,31 @@ fn hss_start_error(status: i32) -> JlinkError {
         format!("JLINK_HSS_Start 返回失败状态 {status}"),
         true,
     )
+    .with_detail("dll_return_code", json!(status))
+}
+
+fn validate_probe_serial(expected: u32, result: i32) -> Result<(), JlinkError> {
+    let actual = u32::try_from(result).map_err(|_| {
+        target_connection_error(format!("JLINKARM_GetSN 返回 {result}，无法确认探针身份"))
+            .with_detail("dll_return_code", json!(result))
+            .with_detail("expected_serial", json!(expected))
+    })?;
+    if actual != expected {
+        return Err(target_connection_error(format!(
+            "探针身份不匹配：期望 {expected}，实际 {actual}"
+        )));
+    }
+    Ok(())
+}
+
+fn connect_error(status: i32) -> JlinkError {
+    let error = target_connection_error(format!("JLINKARM_Connect 返回 {status}"))
+        .with_detail("dll_return_code", json!(status));
+    if status == -257 {
+        error.with_detail("dll_error_name", json!("JLINK_ERR_EMU_COMM_ERROR"))
+    } else {
+        error
+    }
 }
 
 /// Requires the reset-halt preparation established for the frozen Flash algorithm.
@@ -2082,9 +2285,66 @@ mod tests {
 
     #[test]
     fn hss_start_failure_is_retryable_by_public_contract() {
-        let error = hss_start_error(-1);
+        let error = hss_start_error(-2);
+        assert!(error.message.contains("-2"));
         assert_eq!(error.code, ErrorCode::HssStartFailed);
         assert!(error.retryable);
+        assert_eq!(error.details.unwrap()["dll_return_code"], -2);
+    }
+
+    #[test]
+    #[ignore = "requires a selected DLL for export resolution only; GetSN is stubbed"]
+    fn get_sn_failure_keeps_connect_context_and_never_retries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn failed_serial() -> i32 {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            super::capture_dll_diagnostic(b"error: ", c"serial unavailable".as_ptr());
+            -3
+        }
+        let path = PathBuf::from(env::var("JLINK_MCP_T_P3_ABI_DLL").unwrap());
+        let mut gateway = DllGateway::load(&path).unwrap();
+        gateway.api.get_serial = failed_serial;
+        super::reset_dll_diagnostics();
+        super::capture_dll_diagnostic(b"log: ", c"connection context".as_ptr());
+        let error = gateway.confirm_probe_serial(260_106_173).unwrap_err();
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+        let details = error.details.unwrap();
+        assert_eq!(details["dll_return_code"], -3);
+        assert_eq!(
+            details["dll_diagnostics"],
+            "log: connection context\nerror: serial unavailable"
+        );
+        assert!(super::take_dll_diagnostics().is_none());
+        assert!(!gateway.opened);
+    }
+
+    #[test]
+    fn signed_get_sn_failure_never_becomes_a_probe_identity() {
+        for expected in [260_106_173, 4_294_967_293] {
+            let error = super::validate_probe_serial(expected, -3).unwrap_err();
+            assert_eq!(error.code, ErrorCode::TargetConnectFailed);
+            assert_eq!(error.details.unwrap()["dll_return_code"], -3);
+            assert!(error.message.contains("GetSN"));
+        }
+        super::validate_probe_serial(260_106_173, 260_106_173).unwrap();
+        let mismatch = super::validate_probe_serial(260_106_173, 123).unwrap_err();
+        assert!(mismatch.message.contains("实际 123"));
+    }
+
+    #[test]
+    fn connect_failure_preserves_transport_code_without_guessing_unknown_codes() {
+        let error = super::connect_error(-257);
+        assert_eq!(error.code, ErrorCode::TargetConnectFailed);
+        let details = error.details.unwrap();
+        assert_eq!(details["dll_return_code"], -257);
+        assert_eq!(details["dll_error_name"], "JLINK_ERR_EMU_COMM_ERROR");
+        assert!(
+            !super::connect_error(-2)
+                .details
+                .unwrap()
+                .contains_key("dll_error_name")
+        );
     }
 
     #[test]
@@ -2257,6 +2517,177 @@ mod tests {
         assert!(!details.contains_key("actual_length"));
     }
 
+    mod attach_fixture {
+        use super::{
+            DllGateway, ErrorCode, PathBuf, ProgramExecutionFacts, TargetConnectionSpec,
+            TargetInterface, env,
+        };
+        use std::ffi::{CStr, c_char};
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+
+        static HALTED: AtomicBool = AtomicBool::new(false);
+        static ID: AtomicU32 = AtomicU32::new(42);
+        static TRACE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        unsafe extern "C" fn open(
+            _: Option<crate::gateway::DllLogFn>,
+            _: Option<crate::gateway::DllLogFn>,
+        ) -> *const c_char {
+            std::ptr::null()
+        }
+        unsafe extern "C" fn close() {
+            TRACE.lock().unwrap().push("close".into());
+        }
+        unsafe extern "C" fn command(cmd: *const c_char, _: *mut c_char, _: i32) -> i32 {
+            // SAFETY: exec_command supplies a live CString for this call.
+            let text = unsafe { CStr::from_ptr(cmd) }.to_string_lossy();
+            if text.starts_with("device = ") {
+                TRACE.lock().unwrap().push(text.into_owned());
+            }
+            0
+        }
+        unsafe extern "C" fn connect() -> i32 {
+            TRACE.lock().unwrap().push("connect".into());
+            0
+        }
+        unsafe extern "C" fn halt() -> i8 {
+            TRACE.lock().unwrap().push("halt".into());
+            HALTED.store(true, SeqCst);
+            0
+        }
+        unsafe extern "C" fn is_halted() -> i8 {
+            i8::from(HALTED.load(SeqCst))
+        }
+        unsafe extern "C" fn connected() -> i8 {
+            1
+        }
+        unsafe extern "C" fn id() -> u32 {
+            ID.load(SeqCst)
+        }
+        unsafe extern "C" fn serial() -> i32 {
+            123
+        }
+        unsafe extern "C" fn probe(_: u32) -> i32 {
+            0
+        }
+        unsafe extern "C" fn interface(_: i32) -> i32 {
+            0
+        }
+        unsafe extern "C" fn speed(_: i32) {}
+        unsafe extern "C" fn read(_: u32, _: u32, _: *mut u32, _: *mut u8) -> i32 {
+            1
+        }
+
+        fn stub_gateway() -> DllGateway {
+            let path = PathBuf::from(env::var("JLINK_MCP_T_P3_ABI_DLL").unwrap());
+            let mut gateway = DllGateway::load(&path).unwrap();
+            let api = &mut gateway.api;
+            api.open_ex = open;
+            api.close = close;
+            api.exec_command = command;
+            api.connect = connect;
+            api.halt = halt;
+            api.is_halted = is_halted;
+            api.is_connected = connected;
+            api.get_target_id = id;
+            api.get_serial = serial;
+            api.select_probe = probe;
+            api.select_tif = interface;
+            api.set_speed = speed;
+            api.read_mem_u32 = read;
+            gateway
+        }
+
+        #[test]
+        #[ignore = "requires 6.98a device database only; probe and target functions are stubbed"]
+        fn z20k146m_program_handoff_is_single_and_requires_halted_identity() {
+            let spec =
+                TargetConnectionSpec::new("Z20K146M", TargetInterface::Swd, 1000, Some(123), None)
+                    .unwrap();
+            let mut gateway = stub_gateway();
+            for changed in [false, true] {
+                HALTED.store(false, SeqCst);
+                TRACE.lock().unwrap().clear();
+                gateway.open_target(&spec).unwrap();
+                let mut facts = ProgramExecutionFacts::new();
+                assert!(gateway.prepare_flash_operation(&mut facts).is_err());
+                assert!(!facts.side_effect_dispatched);
+                if changed {
+                    ID.store(43, SeqCst);
+                }
+                let result = gateway.select_program_device(&spec, &mut facts);
+                assert!(facts.side_effect_dispatched);
+                if changed {
+                    assert_eq!(result.unwrap_err().code, ErrorCode::TargetConnectFailed);
+                } else {
+                    assert!(result.unwrap());
+                    assert!(!gateway.select_program_device(&spec, &mut facts).unwrap());
+                }
+                gateway.close_target();
+                assert_eq!(
+                    *TRACE.lock().unwrap(),
+                    [
+                        "device = Cortex-M4",
+                        "connect",
+                        "halt",
+                        "close",
+                        "device = Z20K146M",
+                        "connect",
+                        "close"
+                    ]
+                );
+            }
+        }
+    }
+    #[test]
+    fn z20k146m_uses_core_only_for_running_attach() {
+        use super::ConnectionMode::{Device, RunningAttach};
+        for name in ["Z20K146M", " z20k146m "] {
+            assert_eq!(super::ConnectionMode::for_debug(name), RunningAttach);
+            assert_eq!(RunningAttach.dll_device(name), "Cortex-M4");
+            assert_eq!(Device.dll_device(name), name);
+        }
+        for name in ["Z20K146MC", "Z20K118N", "S32K144"] {
+            assert_eq!(super::ConnectionMode::for_debug(name), Device);
+        }
+        RunningAttach
+            .check_attach(false, false, TargetState::Running)
+            .unwrap();
+        for state in [
+            TargetState::Halted,
+            TargetState::HardFault,
+            TargetState::Unknown,
+        ] {
+            assert!(
+                !RunningAttach
+                    .check_attach(false, false, state)
+                    .unwrap_err()
+                    .retryable
+            );
+        }
+        for markers in [(true, false), (false, true), (true, true)] {
+            assert!(
+                RunningAttach
+                    .check_attach(markers.0, markers.1, TargetState::Running)
+                    .is_err()
+            );
+        }
+        Device
+            .check_attach(true, true, TargetState::Halted)
+            .unwrap();
+    }
+
+    #[test]
+    fn script_reports_survive_text_truncation_but_not_a_new_connection() {
+        let mut log = DllDiagnosticBuffer::new();
+        log.append(b"log: ", &[b'x'; DLL_DIAGNOSTIC_BYTES]);
+        log.append(b"log: ", b"Init SRAM Begin\r\n");
+        assert!(log.sram_init_begin && !log.sram_init_end);
+        log.append(b"log: ", b"Init SRAM End");
+        assert!(log.sram_init_end);
+        assert!(log.take().unwrap().ends_with("[diagnostics truncated]"));
+        assert!(!log.sram_init_begin && !log.sram_init_end);
+    }
+
     #[test]
     fn dll_diagnostics_are_bounded_and_cleared_after_take() {
         let mut diagnostics = DllDiagnosticBuffer::new();
@@ -2273,12 +2704,45 @@ mod tests {
     #[test]
     #[ignore = "requires the explicitly fingerprinted J-Link 6.98a DLL"]
     fn t_p3_abi_frozen_dll_has_required_hss_exports() {
+        unsafe extern "C" fn failed_stop() -> i32 {
+            -1
+        }
         let path = PathBuf::from(
             env::var("JLINK_MCP_T_P3_ABI_DLL")
                 .expect("JLINK_MCP_T_P3_ABI_DLL must name the frozen DLL"),
         );
-        let gateway = DllGateway::load(&path).expect("load frozen DLL");
+        let mut gateway = DllGateway::load(&path).expect("load frozen DLL");
         assert!(gateway.api.hss.missing_exports().is_empty());
+        // Replace native functions before exercising the ownership guards.
+        gateway.api.hss.read = Some(hss_read_stub);
+        gateway.api.hss.stop = Some(hss_stop_stub);
+        let mut buffer = [0; 64];
+        gateway.hss_blocks = Some(vec![HssBlock::default()]);
+        assert_eq!(gateway.read_hss(&mut buffer, 8).unwrap(), 0);
+        gateway.stop_hss().unwrap();
+        assert_eq!(
+            gateway.read_hss(&mut buffer, 8).unwrap_err().code,
+            ErrorCode::InvalidStateTransition
+        );
+        assert_eq!(
+            gateway.stop_hss().unwrap_err().code,
+            ErrorCode::InvalidStateTransition
+        );
+        gateway.hss_blocks = Some(vec![HssBlock::default()]);
+        gateway.api.hss.stop = Some(failed_stop);
+        assert_eq!(
+            gateway.stop_hss().unwrap_err().code,
+            ErrorCode::TargetRecoveryFailed
+        );
+        assert!(gateway.is_quarantined());
+        assert_eq!(
+            gateway.read_hss(&mut buffer, 8).unwrap_err().code,
+            ErrorCode::InvalidStateTransition
+        );
+        assert_eq!(
+            gateway.stop_hss().unwrap_err().code,
+            ErrorCode::InvalidStateTransition
+        );
     }
 
     #[test]

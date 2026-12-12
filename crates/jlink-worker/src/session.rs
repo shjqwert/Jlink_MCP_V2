@@ -310,6 +310,14 @@ impl TargetSessionManager {
         self.firmware_identity = None;
     }
 
+    /// The probe lease and target ID survived the handoff, validation evidence did not.
+    pub(crate) fn record_program_reconnect(&mut self) {
+        self.connection_generation = self.connection_generation.wrapping_add(1);
+        self.target_state = TargetState::Halted;
+        self.recovery_notifications.clear();
+        self.invalidate_validation(ValidationInvalidation::TargetConfigurationChanged);
+    }
+
     /// Records a confirmed Flash mutation before any fallible verification or post-action.
     pub(crate) fn record_flash_modified(&mut self) {
         self.clear_firmware_identity();
@@ -953,6 +961,16 @@ mod tests {
         completed
             .ensure_program_allowed(&spec)
             .expect("Flash invalidates cache without losing active target identity");
+
+        completed.record_firmware_identity(&spec, &firmware);
+        let generation = completed.connection_generation;
+        completed.record_program_reconnect();
+        assert_eq!(completed.connection_generation, generation + 1);
+        assert!(completed.validation_key.is_none());
+        assert!(completed.validation_checks.is_empty());
+        assert!(completed.firmware_identity.is_none());
+        assert_eq!(completed.target_state, TargetState::Halted);
+        completed.ensure_program_allowed(&spec).unwrap();
 
         let mut uncertain = manager();
         uncertain.connection_state = ConnectionState::Connected;

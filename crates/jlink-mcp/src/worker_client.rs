@@ -68,6 +68,19 @@ pub struct WorkerAttachment {
 }
 
 impl WorkerAttachment {
+    pub(crate) fn disconnect(slot: &mut Option<Self>) -> Result<(), JlinkError> {
+        let Some(attachment) = slot.as_ref() else {
+            return Ok(());
+        };
+        // A rejected disconnect (e.g. active HSS) must retain the live session.
+        attachment.client.disconnect()?;
+        // After acknowledgement never send a second command to the retiring
+        // endpoint, even if the process subsequently fails during DLL unload.
+        slot.take()
+            .expect("disconnect was acknowledged")
+            .wait_for_exit()
+    }
+
     /// Returns the spawned process handle when this call created the Worker.
     pub fn spawned_child_mut(&mut self) -> Option<&mut Child> {
         self.child.as_mut()
@@ -80,33 +93,38 @@ impl WorkerAttachment {
     /// Returns a stable cleanup, transport, protocol, or process-wait error.
     pub fn shutdown(&mut self) -> Result<(), JlinkError> {
         self.client.shutdown()?;
+        self.wait_for_exit()
+    }
+
+    fn wait_for_exit(&mut self) -> Result<(), JlinkError> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{
+            Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::WaitForSingleObject,
+        };
         let Some(child) = self.child.as_mut() else {
             return Ok(());
         };
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if child
-                .try_wait()
-                .map_err(|error| {
-                    JlinkError::new(
-                        ErrorCode::WorkerUnavailable,
-                        format!("无法检查关闭中的 jlink-worker：{error}"),
-                        false,
-                    )
-                })?
-                .is_some()
-            {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err(JlinkError::new(
-                    ErrorCode::WorkerUnavailable,
-                    "jlink-worker 未在两秒正常关闭边界内退出",
-                    false,
-                ));
-            }
-            thread::sleep(ATTACH_POLL);
-        }
+        // Wait on the exact child, avoiding the race between polling and checking
+        // a separate deadline. Never terminate or resend a command after an ACK.
+        // SAFETY: the child owns this synchronization handle for the entire wait.
+        let observed = unsafe { WaitForSingleObject(child.as_raw_handle(), 2_000) };
+        let message = match observed {
+            WAIT_OBJECT_0 => match child.wait() {
+                Ok(status) if status.success() => return Ok(()),
+                Ok(status) => format!("jlink-worker 在关闭期间异常退出：{status}"),
+                Err(error) => format!("无法读取 jlink-worker 退出状态：{error}"),
+            },
+            WAIT_TIMEOUT => "jlink-worker 未在两秒正常关闭边界内退出".to_owned(),
+            _ => format!(
+                "无法等待 jlink-worker 退出：{}",
+                std::io::Error::last_os_error()
+            ),
+        };
+        let error = JlinkError::new(ErrorCode::WorkerUnavailable, message, false)
+            .with_detail("worker_pid", json!(child.id()))
+            .with_detail("wait_result", json!(observed));
+        Err(self.client.transport_error(error))
     }
 }
 
@@ -761,7 +779,31 @@ mod tests {
             ConnectNamedPipe(raw, std::ptr::null_mut());
         }
         let mut file = File::from(owned);
-        let _: jlink_domain::IpcRequest = jlink_domain::read_ipc_frame(&mut file).unwrap();
+        let request: jlink_domain::IpcRequest = jlink_domain::read_ipc_frame(&mut file).unwrap();
+        if request.command == SessionCommand::Disconnect {
+            let mode = std::env::var("JLINK_TEST_PEER_MODE").unwrap();
+            let reply = if mode == "reject" {
+                super::IpcResponse::failure(
+                    request.protocol_version,
+                    request.request_id,
+                    JlinkError::new(ErrorCode::OperationConflict, "active capture", false),
+                )
+            } else {
+                super::IpcResponse::success(
+                    request.protocol_version,
+                    request.request_id,
+                    serde_json::json!({}),
+                )
+            };
+            super::write_ipc_frame(&mut file, &reply).unwrap();
+            // The pipe response precedes process teardown, as in the real Worker.
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            if mode == "fail" {
+                std::process::exit(7);
+            }
+            std::fs::write(std::env::var_os("JLINK_TEST_DONE").unwrap(), b"done").unwrap();
+            return;
+        }
         std::thread::sleep(std::time::Duration::from_secs(60));
     }
 
@@ -771,25 +813,29 @@ mod tests {
         check_unresponsive_peer(false);
     }
 
-    fn check_unresponsive_peer(owned: bool) {
+    fn spawn_peer(
+        root: &std::path::Path,
+        mode: &str,
+        owned: bool,
+    ) -> (WorkerClient, std::process::Child) {
         use std::{
             process::{Command, Stdio},
             time::{Duration, Instant},
         };
-        let root = tempfile::tempdir().unwrap();
         let mut client =
-            WorkerClient::for_probe(&format!("silent-{}", std::process::id())).unwrap();
-        let ready = root.path().join("ready");
+            WorkerClient::for_probe(&format!("{mode}-{}", std::process::id())).unwrap();
+        let ready = root.join("ready");
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "worker_client::tests::silent_peer_child"])
             .env("JLINK_TEST_SILENT_PIPE", client.endpoint())
             .env("JLINK_TEST_READY", &ready)
+            .env("JLINK_TEST_PEER_MODE", mode)
+            .env("JLINK_TEST_DONE", root.join("done"))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let mut diagnostics =
-            super::WorkerDiagnostics::new(root.path(), child.id(), &"00".repeat(32));
+        let mut diagnostics = super::WorkerDiagnostics::new(root, child.id(), &"00".repeat(32));
         if owned {
             diagnostics.retain_child(&child).unwrap();
         }
@@ -802,6 +848,102 @@ mod tests {
             let _ = child.kill();
             panic!("test peer did not start");
         }
+        (client, child)
+    }
+
+    #[test]
+    #[ignore = "requires a built worker and selected DLL; never opens a probe"]
+    fn real_worker_disconnect_handoff_without_target() {
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        use windows_sys::Win32::{
+            Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let spec = super::WorkerLaunchSpec {
+            executable: std::env::var_os("JLINK_TEST_WORKER").unwrap().into(),
+            lease_root: root.path().join("leases"),
+            capture_root: root.path().join("captures"),
+            probe_identity: format!("offline-handoff-{}", std::process::id()),
+            dll_path: std::env::var_os("JLINK_MCP_T_P3_ABI_DLL").unwrap().into(),
+            dll_sha256: std::env::var("JLINK_TEST_DLL_SHA256").unwrap(),
+        };
+        let mut pending_at_ack = 0;
+        for round in 0..20 {
+            let mut worker = super::attach_or_spawn(&spec).unwrap();
+            assert!(worker.spawned && worker.status.dll_loaded);
+            assert_eq!(
+                worker.status.connection_state,
+                jlink_domain::ConnectionState::Disconnected
+            );
+            if round % 2 == 0 {
+                // Observe the old acknowledgement boundary, then reap before reusing the endpoint.
+                worker.client.disconnect().unwrap();
+                let child = worker.spawned_child_mut().unwrap();
+                pending_at_ack += usize::from(child.try_wait().unwrap().is_none());
+                worker.wait_for_exit().unwrap();
+            } else {
+                let process = worker
+                    .spawned_child_mut()
+                    .unwrap()
+                    .as_handle()
+                    .try_clone_to_owned()
+                    .unwrap();
+                super::WorkerAttachment::disconnect(&mut Some(worker)).unwrap();
+                // SAFETY: the duplicate stays live and has synchronization rights.
+                let observed = unsafe { WaitForSingleObject(process.as_raw_handle(), 0) };
+                assert_eq!(observed, WAIT_OBJECT_0);
+            }
+        }
+        eprintln!(
+            "worker still running at IPC acknowledgement: {pending_at_ack}/10; after disconnect: 0/10"
+        );
+    }
+
+    #[test]
+    fn disconnect_waits_for_exit_and_keeps_only_rejected_sessions() {
+        for mode in ["clean", "fail", "reject"] {
+            let root = tempfile::tempdir().unwrap();
+            let (client, child) = spawn_peer(root.path(), mode, true);
+            let mut slot = Some(super::WorkerAttachment {
+                client,
+                spawned: true,
+                status: super::WorkerStatus {
+                    worker_pid: child.id(),
+                    parent_pid: std::process::id(),
+                    probe_identity_hash: String::new(),
+                    dll_loaded: false,
+                    dll_sha256: String::new(),
+                    connection_state: jlink_domain::ConnectionState::Connected,
+                    target_state: jlink_domain::TargetState::Unknown,
+                    target_id: None,
+                    hss_active: mode == "reject",
+                    validation_cached: false,
+                    validation_runs: 0,
+                    recovery_notifications: vec![],
+                },
+                child: Some(child),
+            });
+            let result = super::WorkerAttachment::disconnect(&mut slot);
+            assert_eq!(slot.is_some(), mode == "reject");
+            match mode {
+                "clean" => {
+                    result.unwrap();
+                    assert!(root.path().join("done").exists());
+                }
+                "fail" => assert_eq!(result.unwrap_err().code, ErrorCode::WorkerUnavailable),
+                _ => {
+                    assert_eq!(result.unwrap_err().code, ErrorCode::OperationConflict);
+                    slot.unwrap().child.unwrap().wait().unwrap();
+                }
+            }
+        }
+    }
+
+    fn check_unresponsive_peer(owned: bool) {
+        use std::time::{Duration, Instant};
+        let root = tempfile::tempdir().unwrap();
+        let (client, mut child) = spawn_peer(root.path(), "silent", owned);
         let started = Instant::now();
         let error = client
             .request_with_timeout(SessionCommand::HssStart, |r| r, Duration::from_millis(100))
@@ -834,9 +976,17 @@ mod tests {
     #[test]
     fn dispatched_side_effect_is_uncertain_but_verify_remains_retryable() {
         let transport = || JlinkError::new(ErrorCode::IpcProtocolError, "pipe closed", false);
-        let flash = dispatched_request_error(SessionCommand::Flash, &transport());
-        assert_eq!(flash.code, ErrorCode::ExecutionUncertain);
-        assert!(!flash.retryable);
+        for command in [
+            SessionCommand::Flash,
+            SessionCommand::HssStart,
+            SessionCommand::WriteVariable,
+            SessionCommand::WriteMemory,
+            SessionCommand::Control,
+        ] {
+            let error = dispatched_request_error(command, &transport());
+            assert_eq!(error.code, ErrorCode::ExecutionUncertain);
+            assert!(!error.retryable);
+        }
         let verify = dispatched_request_error(SessionCommand::Verify, &transport());
         assert_eq!(verify.code, ErrorCode::WorkerUnavailable);
         assert!(verify.retryable);

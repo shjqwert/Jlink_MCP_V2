@@ -196,10 +196,12 @@ struct WorkerRuntime {
     probe_identity: String,
     parent_pid: u32,
     probe_identity_hash: String,
-    _lease: ProbeLease,
     gateway: DllGateway,
     session: TargetSessionManager,
     hss: HssCoordinator,
+    // Rust drops fields in declaration order. Keep the probe exclusive through
+    // gateway cleanup (including parent loss), DLL unload and capture teardown.
+    _lease: ProbeLease,
 }
 
 fn validate_request_contract(request: &IpcRequest) -> Result<(), JlinkError> {
@@ -907,10 +909,10 @@ pub fn run_worker(options: &WorkerOptions) -> Result<(), JlinkError> {
         probe_identity: options.probe_identity.clone(),
         parent_pid: options.parent_pid,
         probe_identity_hash: identity_hash,
-        _lease: lease,
         gateway,
         session: TargetSessionManager::new(options.dll_sha256.clone()),
         hss,
+        _lease: lease,
     };
     let (request_tx, request_rx) = mpsc::channel();
     let listener = thread::spawn(move || listen_for_requests(&endpoint, &request_tx));

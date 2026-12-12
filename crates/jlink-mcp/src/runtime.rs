@@ -319,10 +319,7 @@ impl Runtime {
     }
 
     fn disconnect(&mut self) -> Result<ToolCall, JlinkError> {
-        if let Some(attachment) = &self.attachment {
-            attachment.client.disconnect()?;
-        }
-        self.attachment = None;
+        WorkerAttachment::disconnect(&mut self.attachment)?;
         Ok(ToolCall::success(json!({})))
     }
 
@@ -466,10 +463,7 @@ impl Runtime {
             config_set(&self.config_paths, scope, &patch, state)?;
         }
         if crate::config::connection_patch(&patch) {
-            if let Some(attachment) = &self.attachment {
-                attachment.client.disconnect()?;
-            }
-            self.attachment = None;
+            WorkerAttachment::disconnect(&mut self.attachment)?;
         }
         Ok(ToolCall::success(json!({})))
     }
