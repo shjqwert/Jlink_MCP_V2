@@ -1791,7 +1791,14 @@ fn hss_start_result(snapshot: &HssRunSnapshot) -> Value {
             serde_json::to_value(snapshot.state).expect("HssRunState is serializable"),
         ),
     ]);
-    if snapshot.state == HssRunState::Completed {
+    if snapshot.state == HssRunState::Running {
+        // Admission and first complete record are distinct. Recovered starts
+        // expose the current count without polling or repeating native Start.
+        result.insert(
+            "complete_records".to_owned(),
+            json!(snapshot.complete_records),
+        );
+    } else if snapshot.state == HssRunState::Completed {
         result.insert("elapsed_us".to_owned(), json!(snapshot.elapsed_us));
         let mut quality = serde_json::to_value(&snapshot.quality)
             .expect("HssQualitySummary is serializable")
@@ -2788,6 +2795,21 @@ mod hss_state_tests {
             reason: None,
             recoverable: None,
             recovery_notifications: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn running_start_distinguishes_admission_from_first_complete_record() {
+        let mut running = snapshot(HssRunState::Running, HssDataIntegrity::Unknown);
+        for count in [0, 1, 25] {
+            running.complete_records = count;
+            let result = hss_start_result(&running);
+            assert_eq!(result["state"], "running");
+            assert_eq!(result["complete_records"], count);
+            assert_eq!(
+                hss_status_result(&running).unwrap()["complete_records"],
+                count
+            );
         }
     }
 

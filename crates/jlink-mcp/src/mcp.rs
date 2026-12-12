@@ -817,7 +817,7 @@ fn hss_tool() -> Value {
     ));
     tool_definition(
         "jlink_hss",
-        "Use for: fixed-duration capture plan/start/status/query: overview/changes/window/around_event. Prefer return_when=started on long runs. Do not use for: live reads/target status. Ambiguity: one capture_id/capture_key; cursor continues pages.",
+        "Use for: fixed-duration capture plan/start/status/query: overview/changes/window/around_event. Before a stimulus requiring capture, confirm running and complete_records>0. Do not use for: live reads/target status. Ambiguity: one capture_id/capture_key; cursor continues pages.",
         with_hss_input_definitions(action_union(variants)),
         hss_output_schema(),
         annotations(false, true, true),
@@ -2308,6 +2308,19 @@ mod tests {
             &current,
         )
         .expect("V1.0 quality remains valid under the current output contract");
+    }
+
+    #[test]
+    fn hss_running_counts_fit_both_public_and_action_schemas() {
+        for action in ["start", "status"] {
+            let schema = super::hss_action_output_schema(&json!({"action": action}));
+            for count in [0, 1] {
+                let running =
+                    json!({"capture_id":"cap-state", "state":"running", "complete_records":count});
+                jsonschema::validate(&schema, &running).unwrap();
+                jsonschema::validate(&hss_output_schema(), &running).unwrap();
+            }
+        }
     }
 
     #[test]

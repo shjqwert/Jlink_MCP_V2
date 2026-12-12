@@ -186,8 +186,11 @@ HSS has no stop action. Prefer `return_when: started` for a capture expected to
 outlast a normal tool turn, then use `status` and `query`; reserve
 `return_when: completed` for a short capture that fits the current tool wait. The
 same named operator owns the capture through its terminal state or explicit handoff.
-When an authorized stimulus must occur during capture, use `return_when: started`
-and have that operator issue the allowed serialized write after start succeeds.
+When an authorized stimulus must be recorded, use `return_when: started`.
+Confirm `state=running` and `complete_records > 0` for the same capture before
+issuing the stimulus. If the count is zero, use `hss.status` to check progress.
+Withhold that stimulus if no complete record arrives or the run ends. Never
+delay an authorized safety stop to wait for a sample.
 
 `target.status` reports cached connection/CPU state; `hss.status` reports capture
 lifecycle and quality. `state_source=session_cache` is not a fresh target read.
@@ -245,6 +248,10 @@ follow-up inspect call. Inspect is current state; HSS query is historical data.
   up to 40 s for its own child to exit. A timeout with
   `worker_shutdown_acknowledged=true` means exit was unconfirmed. Never resend
   the command or assume the probe has been handed off.
+- If `hss_reconnect_required=true`, use status or history to inspect the failed
+  capture. Other authorized debug operations remain available. Before a new
+  acquisition, explicitly disconnect and reconnect when safe, then use a new
+  key. Do not automatically reconnect or replay a start or write.
 - Unconfirmed HSS native cleanup quarantines the session. Status/history remain
   available, but further device operations require closing that Worker. Do not
   treat ordinary static rejection as a quarantined session. A write whose DLL

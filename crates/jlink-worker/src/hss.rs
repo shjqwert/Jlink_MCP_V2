@@ -99,6 +99,9 @@ pub(crate) struct HssCoordinator {
     store: CaptureStore,
     registry: HssStartRegistry,
     retired_keys: BTreeMap<String, String>,
+    // A negative native Start can leave 6.98a active even without a stream.
+    // Only a new Worker gives us a fresh DLL instance.
+    failed_native_start: Option<String>,
     active: Option<ActiveCapture>,
     terminal: BTreeMap<String, TerminalCapture>,
 }
@@ -162,6 +165,7 @@ impl HssCoordinator {
             store,
             registry: HssStartRegistry::new(),
             retired_keys,
+            failed_native_start: None,
             active: None,
             terminal,
         })
@@ -222,6 +226,16 @@ impl HssCoordinator {
             )
             .with_detail("capture_id", json!(previous.capture_id())));
         }
+        if let Some(failed_id) = &self.failed_native_start {
+            self.registry.rollback_created(&plan, &reservation);
+            return Err(JlinkError::new(
+                ErrorCode::OperationConflict,
+                "上次 HSS 启动失败，当前 Worker 无法确认采集状态。请显式断开后重新连接，再使用新键采集",
+                false,
+            )
+            .with_detail("failed_capture_id", json!(failed_id))
+            .with_detail("hss_reconnect_required", json!(true)));
+        }
         if self.active.is_some() {
             self.registry.rollback_created(&plan, &reservation);
             return Err(JlinkError::new(
@@ -261,7 +275,11 @@ impl HssCoordinator {
         let start_called = Instant::now();
         let start_result = io.start_hss(&plan);
         let started = Instant::now();
-        if let Err(error) = start_result {
+        if let Err(mut error) = start_result {
+            if error.code == ErrorCode::HssStartFailed {
+                self.failed_native_start = Some(capture_id.clone());
+                error = error.with_detail("hss_reconnect_required", json!(true));
+            }
             let error =
                 error.with_detail("start_boundary", json!(StartBoundary::FormalStart.label()));
             return Err(self.record_start_failure(&capture_id, plan, writer, error));
@@ -731,26 +749,27 @@ fn drain_once<I: HssIo>(
         );
     }
     debug_assert_eq!(active.status.lifecycle(), HssRunState::Running);
-    active
-        .writer
-        .as_mut()
-        .expect("active capture owns a writer")
-        .append(host_elapsed_us, CapturePhase::Live, &active.buffer[..read])?;
-    active
-        .incomplete_tail
-        .extend_from_slice(&active.buffer[..read]);
-    let complete_bytes = active.incomplete_tail.len() / record_bytes * record_bytes;
-    let previous_complete_records = active.complete_records;
-    active.complete_records = active.quality.observe_complete_records(
-        active.plan.frame_layout(),
-        &active.incomplete_tail[..complete_bytes],
-        host_elapsed_us,
-    )?;
-    if active.complete_records > previous_complete_records {
-        active.quality.record_live_arrival(host_elapsed_us);
+    if read != 0 {
+        active
+            .writer
+            .as_mut()
+            .expect("active capture owns a writer")
+            .append(host_elapsed_us, CapturePhase::Live, &active.buffer[..read])?;
+        active
+            .incomplete_tail
+            .extend_from_slice(&active.buffer[..read]);
+        let complete_bytes = active.incomplete_tail.len() / record_bytes * record_bytes;
+        if complete_bytes != 0 {
+            active.complete_records = active.quality.observe_complete_records(
+                active.plan.frame_layout(),
+                &active.incomplete_tail[..complete_bytes],
+                host_elapsed_us,
+            )?;
+            active.quality.record_live_arrival(host_elapsed_us);
+            // Retain the allocation and at most one partial record across drains.
+            active.incomplete_tail.drain(..complete_bytes);
+        }
     }
-    let tail = active.incomplete_tail.split_off(complete_bytes);
-    active.incomplete_tail = tail;
     if let Some(index) = active.pending_write_impact.take() {
         active.writes[index].samples_after_next_drain = Some(active.complete_records);
     }
@@ -888,6 +907,10 @@ mod tests {
     }
 
     fn start_plan() -> HssStartPlan {
+        keyed_plan("run-fixture")
+    }
+
+    fn keyed_plan(key: &str) -> HssStartPlan {
         let firmware: FirmwareIdentityPlan = serde_json::from_value(json!({
             "elf_sha256": "11".repeat(32),
             "identity_block": {
@@ -913,7 +936,7 @@ mod tests {
             },
         );
         HssStartPlan::new(
-            "run-fixture",
+            key,
             1,
             1_000,
             HssReturnWhen::Started,
@@ -1115,6 +1138,49 @@ mod tests {
         assert!(snapshot.quality.events.iter().any(|event| {
             event.kind == HssQualityEventKind::ShortFrame && event.occurrences == 2
         }));
+    }
+
+    #[test]
+    fn first_record_requires_all_bytes_and_empty_drain_preserves_write_evidence() {
+        let (_root, mut coordinator) = open_coordinator();
+        let frame = record(1, 42);
+        let mut io = ScriptedHss::healthy([frame[..3].to_vec(), vec![], frame[3..].to_vec()]);
+        let outcome = coordinator
+            .start(
+                "260106173",
+                &target(),
+                start_plan(),
+                TEST_CAPTURE_MAX_BYTES,
+                &mut io,
+                |_| Ok(()),
+            )
+            .unwrap();
+        let id = outcome.snapshot.capture_id;
+        assert_eq!(outcome.snapshot.complete_records, 0);
+        let now = coordinator.active.as_ref().unwrap().started;
+        coordinator.advance_at(&mut io, now).unwrap();
+        assert_eq!(coordinator.status(&id, now).unwrap().complete_records, 0);
+        // The worker cannot infer the purpose of a write (e.g. a safety stop).
+        let token = coordinator
+            .begin_write("stop", HssWriteKind::VariableWrite, now, now)
+            .unwrap();
+        coordinator.finish_write(token, now, Ok(()));
+        coordinator.advance_at(&mut io, now).unwrap();
+        let pending = coordinator.status(&id, now).unwrap();
+        assert_eq!(pending.complete_records, 0);
+        assert_eq!(pending.writes[0].samples_after_next_drain, Some(0));
+        coordinator.advance_at(&mut io, now).unwrap();
+        let ready = coordinator.status(&id, now).unwrap();
+        assert_eq!(ready.state, HssRunState::Running);
+        assert_eq!(ready.complete_records, 1);
+        assert_eq!(ready.drain.calls, 3);
+        let final_state = complete_capture(&mut coordinator, &mut io, &id);
+        assert_eq!(final_state.state, HssRunState::Completed);
+        assert_eq!(final_state.complete_records, 1);
+        assert_eq!(
+            io.calls,
+            ["start", "drain", "drain", "drain", "drain", "stop"]
+        );
     }
 
     #[test]
@@ -1425,17 +1491,13 @@ mod tests {
     #[test]
     fn controlled_start_failure_is_queryable_and_idempotent_without_partial_data() {
         let plan = start_plan();
-        let mut io = ScriptedHss {
-            start_error: Some(JlinkError::new(
-                ErrorCode::HssStartFailed,
-                "start failed",
-                true,
-            )),
-            stop_error: None,
-            reads: VecDeque::new(),
-            calls: Vec::new(),
-        };
-        let (_store_root, mut coordinator) = open_coordinator();
+        let mut io = ScriptedHss::healthy([]);
+        io.start_error = Some(JlinkError::new(
+            ErrorCode::HssStartFailed,
+            "start failed",
+            true,
+        ));
+        let (store_root, mut coordinator) = open_coordinator();
         let error = coordinator
             .start(
                 "260106173",
@@ -1446,15 +1508,14 @@ mod tests {
                 |_| Ok(()),
             )
             .expect_err("DLL Start failure remains a tool error");
-        let capture_id = error
-            .details
-            .as_ref()
-            .and_then(|details| details.get("capture_id"))
-            .and_then(serde_json::Value::as_str)
+        let details = error.details.unwrap();
+        let capture_id = details["capture_id"]
+            .as_str()
             .expect("failed capture identity");
         let failed = coordinator
             .status(capture_id, Instant::now())
             .expect("failed start is retained");
+        assert_eq!(details["hss_reconnect_required"], true);
         assert_eq!(failed.state, HssRunState::Failed);
         assert_eq!(failed.failure_code, Some(ErrorCode::HssStartFailed));
         assert!(!failed.partial_available);
@@ -1479,7 +1540,96 @@ mod tests {
             .expect("same key and request recover the failed identity");
         assert!(!recovered.started_new);
         assert_eq!(recovered.snapshot.capture_id, failed.capture_id);
+        let blocked = coordinator
+            .start(
+                "260106173",
+                &target(),
+                keyed_plan("new-key"),
+                TEST_CAPTURE_MAX_BYTES,
+                &mut io,
+                |_| panic!("must not preflight"),
+            )
+            .unwrap_err();
+        assert_eq!(blocked.code, ErrorCode::OperationConflict);
+        let details = blocked.details.unwrap();
+        assert_eq!(details["failed_capture_id"], failed.capture_id);
+        assert_eq!(details["hss_reconnect_required"], true);
+        assert!(coordinator.registry.capture_id_for_key("new-key").is_none());
+        assert!(!coordinator.shutdown(&mut io).unwrap());
         assert_eq!(io.calls, ["start"]);
+        drop(coordinator);
+        let mut fresh = HssCoordinator::open(store_root.path(), "260106173").unwrap();
+        let mut io = ScriptedHss::healthy([record(1, 42)]);
+        let reused = fresh
+            .start(
+                "260106173",
+                &target(),
+                start_plan(),
+                TEST_CAPTURE_MAX_BYTES,
+                &mut io,
+                |_| panic!("no historical replay"),
+            )
+            .unwrap_err();
+        assert_eq!(reused.code, ErrorCode::CaptureKeyConflict);
+        let next = fresh
+            .start(
+                "260106173",
+                &target(),
+                keyed_plan("new-key"),
+                TEST_CAPTURE_MAX_BYTES,
+                &mut io,
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert!(next.started_new);
+        assert_eq!(
+            complete_capture(&mut fresh, &mut io, &next.snapshot.capture_id).complete_records,
+            1
+        );
+    }
+
+    #[test]
+    fn preflight_failure_does_not_block_later_hss() {
+        let (_root, mut coordinator) = open_coordinator();
+        let mut io = ScriptedHss::healthy([record(1, 42)]);
+        let error = coordinator
+            .start(
+                "260106173",
+                &target(),
+                start_plan(),
+                TEST_CAPTURE_MAX_BYTES,
+                &mut io,
+                |_| {
+                    Err(JlinkError::new(
+                        ErrorCode::HssUnsupported,
+                        "preflight",
+                        false,
+                    ))
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::HssUnsupported);
+        assert!(
+            !error
+                .details
+                .unwrap()
+                .contains_key("hss_reconnect_required")
+        );
+        assert!(io.calls.is_empty());
+        let next = coordinator
+            .start(
+                "260106173",
+                &target(),
+                keyed_plan("valid"),
+                TEST_CAPTURE_MAX_BYTES,
+                &mut io,
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(
+            complete_capture(&mut coordinator, &mut io, &next.snapshot.capture_id).complete_records,
+            1
+        );
     }
 
     #[test]

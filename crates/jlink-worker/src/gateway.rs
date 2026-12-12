@@ -78,6 +78,7 @@ type SetSpeedFn = unsafe extern "C" fn(i32);
 type ConnectFn = unsafe extern "C" fn() -> i32;
 type SelectProbeFn = unsafe extern "C" fn(u32) -> i32;
 type GetSerialFn = unsafe extern "C" fn() -> i32;
+type GetMaxMemBlockFn = unsafe extern "C" fn() -> u32;
 type GetU32Fn = unsafe extern "C" fn() -> u32;
 type GetCharFn = unsafe extern "C" fn() -> i8;
 type HaltFn = unsafe extern "C" fn() -> i8;
@@ -319,6 +320,7 @@ struct Api {
     connect: ConnectFn,
     select_probe: SelectProbeFn,
     get_serial: GetSerialFn,
+    get_max_mem_block: Option<GetMaxMemBlockFn>,
     get_target_id: GetU32Fn,
     get_dll_version: GetU32Fn,
     is_connected: GetCharFn,
@@ -356,6 +358,7 @@ impl Api {
             connect: load_symbol(module, b"JLINKARM_Connect\0")?,
             select_probe: load_symbol(module, b"JLINKARM_EMU_SelectByUSBSN\0")?,
             get_serial: load_symbol(module, b"JLINKARM_GetSN\0")?,
+            get_max_mem_block: load_optional_symbol(module, b"JLINKARM_EMU_GetMaxMemBlock\0"),
             get_target_id: load_symbol(module, b"JLINKARM_GetId\0")?,
             get_dll_version: load_symbol(module, b"JLINKARM_GetDLLVersion\0")?,
             is_connected: load_symbol(module, b"JLINKARM_IsConnected\0")?,
@@ -669,7 +672,9 @@ impl DllGateway {
                 false,
             ));
         }
-        buffer.fill(SENTINEL);
+        // Only the first record is inspected when 6.98a returns zero. Positive
+        // lengths still refer to the entire buffer supplied to the DLL.
+        buffer[..record_bytes].fill(SENTINEL);
         let read = self
             .api
             .hss
@@ -719,20 +724,34 @@ impl DllGateway {
             .hss
             .stop
             .expect("HSS preflight requires the complete export set");
+        reset_dll_diagnostics();
         log_hss_boundary("native_call=Stop boundary=enter");
         // SAFETY: the unique gateway owns the matching successful Start call.
         let result = unsafe { stop() };
         log_hss_boundary(&format!("native_call=Stop boundary=return result={result}"));
         if result < 0 {
             self.quarantine();
-            return Err(JlinkError::new(
+            return Err(attach_dll_diagnostics(JlinkError::new(
                 ErrorCode::TargetRecoveryFailed,
                 format!("JLINK_HSS_Stop 返回失败状态 {result}"),
                 false,
-            ));
+            )));
         }
         self.hss_blocks = None;
+        // A successful public Stop does not attest to probe-side reclamation.
+        self.trace_probe_memory("after_hss_stop");
         Ok(())
+    }
+
+    fn trace_probe_memory(&self, stage: &str) {
+        if std::env::var_os("JLINK_MCP_TRACE_PROBE_MEMORY").as_deref() == Some("1".as_ref())
+            && let Some(bytes) = probe_max_block(self.api.get_max_mem_block)
+        {
+            log_native_boundary(
+                "target",
+                &format!("stage={stage} probe_max_block_bytes={bytes}"),
+            );
+        }
     }
 
     /// Reads authoritative Flash regions from the loaded J-Link device database.
@@ -1406,7 +1425,8 @@ impl DllGateway {
             ),
         );
         if connected < 0 {
-            return Err(attach_dll_diagnostics(connect_error(connected)));
+            let error = attach_dll_diagnostics(connect_error(connected));
+            return Err(diagnose_connect_memory(error, self.api.get_max_mem_block));
         }
         if !self.is_connected().map_err(attach_dll_diagnostics)? {
             return Err(attach_dll_diagnostics(target_connection_error(
@@ -1423,6 +1443,7 @@ impl DllGateway {
         mode.check_attach(begin, end, target_state)?;
         self.connected_spec = Some((spec.clone(), mode));
         self.target_id = Some(target_id);
+        self.trace_probe_memory("after_connect");
         Ok(TargetObservation {
             target_id,
             target_state,
@@ -2173,7 +2194,7 @@ fn classify_register_read_failure(
 fn hss_start_error(status: i32) -> JlinkError {
     JlinkError::new(
         ErrorCode::HssStartFailed,
-        format!("JLINK_HSS_Start 返回失败状态 {status}"),
+        format!("JLINK_HSS_Start 返回失败状态 {status}，再次采集前需显式断开并重新连接"),
         true,
     )
     .with_detail("dll_return_code", json!(status))
@@ -2201,6 +2222,34 @@ fn connect_error(status: i32) -> JlinkError {
     } else {
         error
     }
+}
+
+fn probe_max_block(query: Option<GetMaxMemBlockFn>) -> Option<u32> {
+    let query = query?;
+    // SAFETY: optional 6.98a x64 getter, no arguments, serialized on the DLL
+    // thread between OpenEx and Close. Zero also means unsupported/short reply.
+    let bytes = unsafe { query() };
+    (bytes != 0).then_some(bytes)
+}
+
+fn diagnose_connect_memory(mut error: JlinkError, query: Option<GetMaxMemBlockFn>) -> JlinkError {
+    let Some(details) = &error.details else {
+        return error;
+    };
+    if details.get("dll_return_code") == Some(&json!(-262))
+        && details
+            .get("dll_diagnostics")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|text| text.contains("low on memory"))
+    {
+        // Preserve the original error. This is a separate observation, not
+        // necessarily the value used inside Connect. Never retry Connect.
+        error = error.with_detail("probe_low_memory_reported", json!(true));
+        if let Some(bytes) = probe_max_block(query) {
+            error = error.with_detail("probe_max_block_recheck_bytes", json!(bytes));
+        }
+    }
+    error
 }
 
 /// Requires the reset-halt preparation established for the frozen Flash algorithm.
@@ -2406,6 +2455,50 @@ mod tests {
         super::validate_probe_serial(260_106_173, 260_106_173).unwrap();
         let mismatch = super::validate_probe_serial(260_106_173, 123).unwrap_err();
         assert!(mismatch.message.contains("实际 123"));
+    }
+
+    #[test]
+    fn connect_memory_recheck_is_scoped_and_preserves_original_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn query() -> u32 {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            408
+        }
+        unsafe extern "C" fn unsupported() -> u32 {
+            0
+        }
+        let low = |code| {
+            super::connect_error(code).with_detail(
+                "dll_diagnostics",
+                serde_json::json!("The connected J-Link is low on memory."),
+            )
+        };
+        for error in [super::connect_error(-262), low(-257)] {
+            let result = super::diagnose_connect_memory(error.clone(), Some(query));
+            assert_eq!(result.details, error.details);
+        }
+        assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+        for getter in [None, Some(unsupported as super::GetMaxMemBlockFn)] {
+            let details = super::diagnose_connect_memory(low(-262), getter)
+                .details
+                .unwrap();
+            assert_eq!(details["probe_low_memory_reported"], true);
+            assert!(!details.contains_key("probe_max_block_recheck_bytes"));
+        }
+        let original = low(-262);
+        let result = super::diagnose_connect_memory(original.clone(), Some(query));
+        assert_eq!(result.code, original.code);
+        assert_eq!(result.retryable, original.retryable);
+        assert_eq!(result.message, original.message);
+        let details = result.details.unwrap();
+        assert_eq!(details["dll_return_code"], -262);
+        assert_eq!(
+            details["dll_diagnostics"],
+            original.details.unwrap()["dll_diagnostics"]
+        );
+        assert_eq!(details["probe_max_block_recheck_bytes"], 408);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -2661,6 +2754,7 @@ mod tests {
             api.close = close;
             api.exec_command = command;
             api.connect = connect;
+            api.get_max_mem_block = None;
             api.halt = halt;
             api.is_halted = is_halted;
             api.is_connected = connected;
@@ -2848,6 +2942,28 @@ mod tests {
     #[test]
     #[ignore = "requires the explicitly fingerprinted J-Link 6.98a DLL"]
     fn t_p3_abi_frozen_dll_has_required_hss_exports() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static QUERIES: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn memory() -> u32 {
+            QUERIES.fetch_add(1, Ordering::Relaxed);
+            408
+        }
+        unsafe extern "C" fn zero_with_data(buffer: *mut c_void, _: u32) -> i32 {
+            // SAFETY: test supplies a buffer of at least eight bytes.
+            unsafe { buffer.cast::<u8>().add(7).write(42) };
+            0
+        }
+        unsafe extern "C" fn multiple_records(buffer: *mut c_void, size: u32) -> i32 {
+            if size < 16 {
+                return -1;
+            }
+            // SAFETY: size was checked above.
+            unsafe { buffer.cast::<u8>().write_bytes(17, 16) };
+            16
+        }
+        unsafe extern "C" fn too_many_bytes(_: *mut c_void, _: u32) -> i32 {
+            65_537
+        }
         unsafe extern "C" fn failed_stop() -> i32 {
             -1
         }
@@ -2857,12 +2973,28 @@ mod tests {
         );
         let mut gateway = DllGateway::load(&path).expect("load frozen DLL");
         assert!(gateway.api.hss.missing_exports().is_empty());
+        assert!(gateway.api.get_max_mem_block.replace(memory).is_some());
         // Replace native functions before exercising the ownership guards.
         gateway.api.hss.read = Some(hss_read_stub);
         gateway.api.hss.stop = Some(hss_stop_stub);
-        let mut buffer = [0; 64];
+        let mut buffer = vec![9; 65_536];
         gateway.hss_blocks = Some(vec![HssBlock::default()]);
         assert_eq!(gateway.read_hss(&mut buffer, 8).unwrap(), 0);
+        assert!(buffer[8..].iter().all(|b| *b == 9));
+        gateway.api.hss.read = Some(zero_with_data);
+        assert_eq!(gateway.read_hss(&mut buffer, 8).unwrap(), 8);
+        assert_eq!(buffer[7], 42);
+        gateway.api.hss.read = Some(multiple_records);
+        assert_eq!(gateway.read_hss(&mut buffer, 8).unwrap(), 16);
+        assert_eq!(&buffer[..16], &[17; 16]);
+        gateway.api.hss.read = Some(hss_read_stub);
+        assert_eq!(gateway.read_hss(&mut buffer, 8).unwrap(), 0);
+        assert_eq!(&buffer[8..16], &[17; 8]);
+        gateway.api.hss.read = Some(too_many_bytes);
+        assert_eq!(
+            gateway.read_hss(&mut buffer, 8).unwrap_err().code,
+            ErrorCode::FrameInvalid
+        );
         gateway.stop_hss().unwrap();
         assert_eq!(
             gateway.read_hss(&mut buffer, 8).unwrap_err().code,
@@ -2879,6 +3011,8 @@ mod tests {
             ErrorCode::TargetRecoveryFailed
         );
         assert!(gateway.is_quarantined());
+        let tracing = env::var("JLINK_MCP_TRACE_PROBE_MEMORY").as_deref() == Ok("1");
+        assert_eq!(QUERIES.load(Ordering::Relaxed), usize::from(tracing));
         assert_eq!(
             gateway.read_hss(&mut buffer, 8).unwrap_err().code,
             ErrorCode::InvalidStateTransition
